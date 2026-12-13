@@ -43,6 +43,10 @@
 
 #define GEMM_LSZ (GEMM_TX * GEMM_TY)
 #define GEMM_LN (GEMM_TY * GEMM_RTY)
+// Pad resident Ls row stride by +4 floats (16-byte aligned for vload4/vload8)
+// to break the 22–32-way shared-memory bank conflict at LN=88 (4*88=352 ≡ 0 mod 32
+// vs 4*92=368 ≡ 16 mod 32).
+#define GEMM_LSTRIDE (GEMM_LN + 4)
 
 // Explicit vector accumulator type for GEMM_VEC / the tri kernel —
 // acc[r] is one vector covering the whole RTX-wide register row, so the
@@ -425,11 +429,11 @@ __kernel void gemm_sq_iter(
 #endif
 
 #if GEMM_ITER_RESIDENT
-    __local float Ls[GEMM_LN * GEMM_LN];
-    // load transposed into padded LN² tile: Ls[k][m] = A[m][k]
+    __local float Ls[GEMM_LN * GEMM_LSTRIDE];
+    // Coalesced global load (k contiguous across lid) into transposed padded tile Ls[k][m] = A[m][k]
     for (int e = lid; e < GEMM_LN * GEMM_LN; e += lsz) {
-        const int k = e / GEMM_LN, m = e - k * GEMM_LN;
-        Ls[e] = (m < n && k < n) ? Ag[m * n + k] : 0.0f;
+        const int m = e / GEMM_LN, k = e - m * GEMM_LN;
+        Ls[k * GEMM_LSTRIDE + m] = (m < n && k < n) ? Ag[m * n + k] : 0.0f;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     for (int it = 0; it < niter; ++it) {
@@ -448,37 +452,37 @@ __kernel void gemm_sq_iter(
 #endif
         for (int kk = 0; kk < GEMM_LN; ++kk) {
 #if GEMM_RTY == 8
-            const float8 av = vload8(0, &Ls[kk * GEMM_LN + gi0]);
+            const float8 av = vload8(0, &Ls[kk * GEMM_LSTRIDE + gi0]);
             const float af[GEMM_RTY] = {av.s0, av.s1, av.s2, av.s3,
                                         av.s4, av.s5, av.s6, av.s7};
 #elif GEMM_RTY == 4
-            const float4 av = vload4(0, &Ls[kk * GEMM_LN + gi0]);
+            const float4 av = vload4(0, &Ls[kk * GEMM_LSTRIDE + gi0]);
             const float af[GEMM_RTY] = {av.s0, av.s1, av.s2, av.s3};
 #else
             float af[GEMM_RTY];
-            for (int r = 0; r < GEMM_RTY; ++r) af[r] = Ls[kk * GEMM_LN + gi0 + r];
+            for (int r = 0; r < GEMM_RTY; ++r) af[r] = Ls[kk * GEMM_LSTRIDE + gi0 + r];
 #endif
 #if GEMM_VEC
   #if GEMM_RTX == 8
-            const vacc_t bv = vload8(0, &Ls[kk * GEMM_LN + gj0]);
+            const vacc_t bv = vload8(0, &Ls[kk * GEMM_LSTRIDE + gj0]);
   #elif GEMM_RTX == 4
-            const vacc_t bv = vload4(0, &Ls[kk * GEMM_LN + gj0]);
+            const vacc_t bv = vload4(0, &Ls[kk * GEMM_LSTRIDE + gj0]);
   #elif GEMM_RTX == 2
-            const vacc_t bv = vload2(0, &Ls[kk * GEMM_LN + gj0]);
+            const vacc_t bv = vload2(0, &Ls[kk * GEMM_LSTRIDE + gj0]);
   #endif
             for (int r = 0; r < GEMM_RTY; ++r)
                 acc[r] = fma((vacc_t)af[r], bv, acc[r]);
 #else
   #if GEMM_RTX == 8
-            const float8 bv = vload8(0, &Ls[kk * GEMM_LN + gj0]);
+            const float8 bv = vload8(0, &Ls[kk * GEMM_LSTRIDE + gj0]);
             const float bf[GEMM_RTX] = {bv.s0, bv.s1, bv.s2, bv.s3,
                                         bv.s4, bv.s5, bv.s6, bv.s7};
   #elif GEMM_RTX == 4
-            const float4 bv = vload4(0, &Ls[kk * GEMM_LN + gj0]);
+            const float4 bv = vload4(0, &Ls[kk * GEMM_LSTRIDE + gj0]);
             const float bf[GEMM_RTX] = {bv.s0, bv.s1, bv.s2, bv.s3};
   #else
             float bf[GEMM_RTX];
-            for (int c = 0; c < GEMM_RTX; ++c) bf[c] = Ls[kk * GEMM_LN + gj0 + c];
+            for (int c = 0; c < GEMM_RTX; ++c) bf[c] = Ls[kk * GEMM_LSTRIDE + gj0 + c];
   #endif
             for (int r = 0; r < GEMM_RTY; ++r)
                 for (int c = 0; c < GEMM_RTX; ++c)
@@ -493,7 +497,7 @@ __kernel void gemm_sq_iter(
             const int gi = gi0 + r;
             for (int c = 0; c < GEMM_RTX; ++c) {
                 const int gj = gj0 + c;
-                const int l = gj * GEMM_LN + gi;
+                const int l = gj * GEMM_LSTRIDE + gi;
                 const float dd = acc[r][c] - Ls[l];
                 er += dd * dd;
                 if (gi == gj) trd += acc[r][c] * scl;
@@ -519,7 +523,7 @@ __kernel void gemm_sq_iter(
         // transposed write-back: D'[gi][gj] = acc → Ls[gj][gi]
         for (int r = 0; r < GEMM_RTY; ++r)
             for (int c = 0; c < GEMM_RTX; ++c)
-                Ls[(gj0 + c) * GEMM_LN + gi0 + r] = acc[r][c] * scl;
+                Ls[(gj0 + c) * GEMM_LSTRIDE + gi0 + r] = acc[r][c] * scl;
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     for (int r = 0; r < GEMM_RTY; ++r) {
@@ -527,7 +531,7 @@ __kernel void gemm_sq_iter(
         if (gi < n) {
             for (int c = 0; c < GEMM_RTX; ++c) {
                 const int gj = gj0 + c;
-                if (gj < n) Cg[gi * n + gj] = Ls[gj * GEMM_LN + gi];
+                if (gj < n) Cg[gi * n + gj] = Ls[gj * GEMM_LSTRIDE + gi];
             }
         }
     }
@@ -673,7 +677,7 @@ __kernel void gemm_sq_iter_tri(
     const int gj0 = (bi + rem) * 8 + part * GEMM_RTX;
     const int gi0 = bi * 8;
 
-    __local float Ls[GEMM_LN * GEMM_LN];
+    __local float Ls[GEMM_LN * GEMM_LSTRIDE];
 #if GEMM_ITER_RED == 3
     __local float red[2 * GEMM_LSZ];
 #elif GEMM_ITER_RED
@@ -681,9 +685,10 @@ __kernel void gemm_sq_iter_tri(
     __local float2 red2[GEMM_LSZ];
 #endif
 
+    // Coalesced global load (k contiguous across lid) into padded Ls[k][m] = A[m][k]
     for (int e = lid; e < GEMM_LN * GEMM_LN; e += lsz) {
-        const int k = e / GEMM_LN, m = e - k * GEMM_LN;
-        Ls[e] = (m < n && k < n) ? Ag[m * n + k] : 0.0f;
+        const int m = e / GEMM_LN, k = e - m * GEMM_LN;
+        Ls[k * GEMM_LSTRIDE + m] = (m < n && k < n) ? Ag[m * n + k] : 0.0f;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     for (int it = 0; it < niter; ++it) {
@@ -693,13 +698,13 @@ __kernel void gemm_sq_iter_tri(
 #pragma unroll GEMM_KU
 #endif
         for (int kk = 0; kk < GEMM_LN; ++kk) {
-            const float8 av = vload8(0, &Ls[kk * GEMM_LN + gi0]);
+            const float8 av = vload8(0, &Ls[kk * GEMM_LSTRIDE + gi0]);
             const float af[GEMM_RTY] = {av.s0, av.s1, av.s2, av.s3,
                                         av.s4, av.s5, av.s6, av.s7};
 #if GEMM_RTX == 4
-            const vacc_t bv = vload4(0, &Ls[kk * GEMM_LN + gj0]);
+            const vacc_t bv = vload4(0, &Ls[kk * GEMM_LSTRIDE + gj0]);
 #elif GEMM_RTX == 2
-            const vacc_t bv = vload2(0, &Ls[kk * GEMM_LN + gj0]);
+            const vacc_t bv = vload2(0, &Ls[kk * GEMM_LSTRIDE + gj0]);
 #endif
             for (int r = 0; r < GEMM_RTY; ++r)
                 acc[r] = fma((vacc_t)af[r], bv, acc[r]);
@@ -713,7 +718,7 @@ __kernel void gemm_sq_iter_tri(
             for (int c = 0; c < GEMM_RTX; ++c) {
                 const int gj = gj0 + c;
                 if (gj >= gi) {
-                    const float dd = acc[r][c] - Ls[gj * GEMM_LN + gi];
+                    const float dd = acc[r][c] - Ls[gj * GEMM_LSTRIDE + gi];
                     er += (gj > gi ? 2.0f : 1.0f) * dd * dd;
                     if (gi == gj) trd += acc[r][c] * scl;
                 }
@@ -745,8 +750,8 @@ __kernel void gemm_sq_iter_tri(
                 const int gj = gj0 + c;
                 if (gj >= gi) {
                     const float v = acc[r][c] * scl;
-                    Ls[gj * GEMM_LN + gi] = v;
-                    if (gj > gi) Ls[gi * GEMM_LN + gj] = v;
+                    Ls[gj * GEMM_LSTRIDE + gi] = v;
+                    if (gj > gi) Ls[gi * GEMM_LSTRIDE + gj] = v;
                 }
             }
         }
@@ -758,7 +763,7 @@ __kernel void gemm_sq_iter_tri(
         for (int c = 0; c < GEMM_RTX; ++c) {
             const int gj = gj0 + c;
             if (gj >= gi && gi < n && gj < n) {
-                const float v = Ls[gj * GEMM_LN + gi];
+                const float v = Ls[gj * GEMM_LSTRIDE + gi];
                 Cg[gi * n + gj] = v;
                 if (gj > gi) Cg[gj * n + gi] = v;
             }

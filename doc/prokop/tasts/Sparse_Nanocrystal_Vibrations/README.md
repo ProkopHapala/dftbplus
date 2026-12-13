@@ -18,6 +18,8 @@ update costs, why the SpGEMM is bandwidth-bound).
   R10/R14 step-time scaling. No R14 trajectory was written.
 - **Sparse_Nanocrystal_Vibrations.report.md** — measurement record.
   §15.16–§15.28 are the ones that count.
+- **[Hessian_Response.plan.md](Hessian_Response.plan.md)** — opt-in
+  complete-mask GPU tangent-response plan and final parity status.
 - **Sparse_Nanocrystal_Vibrations.chat.md** — design discussion. The
   Tier-1 rebuttal (~line 11600 through ~13870) overrides the earlier
   review checklists.

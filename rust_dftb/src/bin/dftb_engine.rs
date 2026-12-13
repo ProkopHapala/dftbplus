@@ -2178,8 +2178,11 @@ fn rhai_sparse_charges(name: &str) -> String {
 ///
 /// `h` is the displacement step in Å (must be ≪ skin/2 — the Verlet skin
 /// guard in `set_coords` enforces this; h = 0.02 Å is the Gate-E plateau).
-/// Each column is warm-started: SCC reuses the previous converged charges.
-/// The engine is restored to the input geometry and re-converged at the end.
+/// Every scalar displacement reuses the central electronic snapshot, without
+/// trajectory extrapolation. Only the final center cleanup forgets the
+/// projector: the engine is center-restored, returned to the input geometry,
+/// and coldly re-converged at the end — including partial
+/// `RUST_DFTB_VIB_MAXCOL` measurement runs.
 ///
 /// H[iα,jβ] = −(F_jβ(+h) − F_jβ(−h)) / 2h, symmetrized, mass-weighted with
 /// standard atomic weights, diagonalized by dense f64 Jacobi-free symmetric
@@ -2258,11 +2261,16 @@ fn rhai_sparse_vibrations(name: &str, h: f64, scc_tol: f64, path: &str) -> Strin
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(8.0);
         let batched = vib_batch > 1 && (frozen || dmm_batch) && !eng.cpu_pair();
+        let response = env_on("RUST_DFTB_VIB_RESPONSE");
         // Central electronic state (manifest §4.12 / Phase G1): every ±h
         // column restores it — identical solver history, no FD asymmetry
-        // from a chained previous column.
-        eng.snapshot_electronic_state()
-            .unwrap_or_else(|e| panic!("vibrations '{name}' snapshot: {e}"));
+        // from a chained previous column. The response path snapshots inside
+        // response_hessian_into after validating the center, so doing it here
+        // too would duplicate the device snapshot.
+        if !response {
+            eng.snapshot_electronic_state()
+                .unwrap_or_else(|e| panic!("vibrations '{name}' snapshot: {e}"));
+        }
         // Policy (manifest §4.12.1): never measure a full Hessian —
         // RUST_DFTB_VIB_MAXCOL bounds the column count; per-column phase
         // timings are always printed so a handful of columns suffices to
@@ -2272,7 +2280,21 @@ fn rhai_sparse_vibrations(name: &str, h: f64, scc_tol: f64, path: &str) -> Strin
             .and_then(|v| v.parse::<usize>().ok());
         eprintln!("[sparse] vibrations '{name}': {n3} columns, h={h} Å, scc_tol={scc_tol:e} frozen={frozen} fixq={fixq} lite={lite} batch={vib_batch} dmm={{ns:{dmm_ns} steps:{dmm_steps} eta:{dmm_eta}}} maxcol={maxcol:?}");
         let t_vib0 = std::time::Instant::now();
-        if batched {
+        if response {
+            if frozen
+                || lite
+                || vib_batch != 1
+                || env_on("RUST_DFTB_VIB_HSONLY")
+                || std::env::var_os("RUST_DFTB_VIB_BATCH").is_some()
+                || std::env::var_os("RUST_DFTB_VIB_DUMPCOL").is_some()
+            {
+                panic!(
+                    "sparse_vibrations '{name}': RUST_DFTB_VIB_RESPONSE=1 is incompatible with frozen={frozen} lite={lite} batch={vib_batch} HSONLY/BATCH/DUMPCOL envs"
+                );
+            }
+            eng.response_hessian_into(h, maxcol.unwrap_or(n3).min(n3), !fixq, &mut hess)
+                .unwrap_or_else(|e| panic!("vibrations '{name}' response hessian: {e}"));
+        } else if batched {
             // F1 batched frozen columns (manifest §F.1): evals in column
             // order (+h,−h adjacent), chunked by vib_batch. JobId = eval
             // index — results scatter to columns, never by slot.
@@ -2446,21 +2468,30 @@ fn rhai_sparse_vibrations(name: &str, h: f64, scc_tol: f64, path: &str) -> Strin
                 }
             }
         }
-        if let Some(mc) = maxcol {
-            let mc = mc.min(n3);
-            return format!("vibrations '{name}': PARTIAL {mc} columns in {:.1}s — measurement run, no eigensolve",
-                t_vib0.elapsed().as_secs_f64());
-        }
-        // Restore input geometry + reconverge so the engine's state is
-        // consistent — skipped when batched (the batched evals never
-        // mutated engine state; it is still the central snapshot).
+        let column_elapsed = t_vib0.elapsed();
+        // Restore the central electronic state, input geometry, and a cold
+        // converged center so later use never inherits the final displaced
+        // column — including partial measurement runs. Skipped when batched
+        // (the batched evals never mutated engine state; it is still the
+        // central snapshot).
         if !batched {
+            eng.restore_central_state()
+                .unwrap_or_else(|e| panic!("vibrations '{name}' restore center: {e}"));
+            eng.forget_projector();
             eng.set_coords(&x0)
                 .unwrap_or_else(|e| panic!("vibrations '{name}' restore set_coords: {e}"));
             eng.scc(80, scc_tol)
                 .unwrap_or_else(|e| panic!("vibrations '{name}' restore scc: {e}"));
+            hnd.have_forces = false;
         }
         sync_geom_coords(name, &x0);
+        if let Some(mc) = maxcol {
+            let mc = mc.min(n3);
+            return format!(
+                "vibrations '{name}': PARTIAL {mc} columns in {:.1}s — measurement run, no eigensolve",
+                column_elapsed.as_secs_f64()
+            );
+        }
 
         // Symmetrize (FD noise + truncation asymmetry — report, don't hide).
         let mut max_asym = 0.0f64;

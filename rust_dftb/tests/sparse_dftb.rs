@@ -657,6 +657,59 @@ fn run_sih4_bold(step: GeomStep, name: &str) {
 }
 
 #[test]
+fn test_sparse_bold_column_order() {
+    let dir = require_sih_sk_dir();
+    let (sp, xyz0) = sih4();
+    let sk = load_sk_for_species(&dir, &sp).unwrap_or_else(|e| panic!("column-order SK: {e}"));
+    let mut warm = SparseDftb::new(sk, &dir, sp.clone(), xyz0.clone())
+        .unwrap_or_else(|e| panic!("column-order warm: {e}"));
+    warm.set_geom_step(GeomStep::BoldXtrDmm);
+    warm.scc(80, 1e-5).expect("column-order warm init");
+    warm.snapshot_electronic_state().expect("column-order central snapshot");
+    let mut refs = Vec::new();
+    for (pass, order) in [
+        [0usize, 1, 2, 3],
+        [3, 2, 1, 0],
+        [2, 0, 3, 1],
+        [0, 1, 2, 3],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if pass == 3 {
+            warm.set_geom_step(GeomStep::BoldDmm);
+        }
+        let mut forces = vec![Vec::new(); 4];
+        for id in order {
+            let mut xyz = xyz0.clone();
+            xyz[id / 2][id / 2] += if id % 2 == 0 { 0.02 } else { -0.02 };
+            warm.restore_central_state().expect("restore SiH4 center");
+            warm.set_coords(&xyz).expect("set SiH4 displacement");
+            warm.scc(80, 1e-5).expect("SiH4 displacement");
+            forces[id] = warm.forces().expect("SiH4 displaced force").forces;
+            assert!(
+                forces[id].len() == xyz.len() && forces[id].iter().flatten().all(|v| v.is_finite()),
+                "pass={pass} id={id}"
+            );
+        }
+        for id in [0, 2] {
+            let signal = max_diff3(&forces[id], &forces[id + 1]) / 0.04;
+            assert!(signal > 0.0, "pass={pass} id={id} signal={signal}");
+            eprintln!("pass={pass} id={id} max raw column={signal:e}");
+        }
+        if pass == 0 {
+            refs = forces;
+        } else {
+            for id in 0..4 {
+                let err = max_diff3(&forces[id], &refs[id]);
+                eprintln!("pass={pass} id={id} max force diff={err:e}");
+                assert_eq!(err, 0.0, "pass={pass} id={id}");
+            }
+        }
+    }
+}
+
+#[test]
 fn test_sparse_dftb_sih4_bold_xtr() {
     run_sih4_bold(GeomStep::BoldXtr, "B1");
 }

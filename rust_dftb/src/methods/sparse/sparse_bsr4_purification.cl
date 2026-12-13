@@ -526,33 +526,33 @@ __kernel void bsr4_spgemm_plan_Bsym(
             const uint ia2 = plan_a_idx[t+2]; const uint bb2 = plan_b_idx[t+2];
             const uint ia3 = plan_a_idx[t+3]; const uint bb3 = plan_b_idx[t+3];
             if(ia0 >= na || ia1 >= na || ia2 >= na || ia3 >= na){ bad = true; break; }
-            __local const float* A0 = lA + ia0*BS2;
-            __global const float* B0 = B + bb0*BS2;
-            __local const float* A1 = lA + ia1*BS2;
-            __global const float* B1 = B + bb1*BS2;
-            __local const float* A2 = lA + ia2*BS2;
-            __global const float* B2 = B + bb2*BS2;
-            __local const float* A3 = lA + ia3*BS2;
-            __global const float* B3 = B + bb3*BS2;
-            s0 = fma(A0[4*r+0], B0[4*c+0], s0);   q0 = fma(A1[4*r+0], B1[4*c+0], q0);
-            s1 = fma(A0[4*r+1], B0[4*c+1], s1);   q1 = fma(A1[4*r+1], B1[4*c+1], q1);
-            s2 = fma(A0[4*r+2], B0[4*c+2], s2);   q2 = fma(A1[4*r+2], B1[4*c+2], q2);
-            s3 = fma(A0[4*r+3], B0[4*c+3], s3);   q3 = fma(A1[4*r+3], B1[4*c+3], q3);
-            u0 = fma(A2[4*r+0], B2[4*c+0], u0);   v0 = fma(A3[4*r+0], B3[4*c+0], v0);
-            u1 = fma(A2[4*r+1], B2[4*c+1], u1);   v1 = fma(A3[4*r+1], B3[4*c+1], v1);
-            u2 = fma(A2[4*r+2], B2[4*c+2], u2);   v2 = fma(A3[4*r+2], B3[4*c+2], v2);
-            u3 = fma(A2[4*r+3], B2[4*c+3], u3);   v3 = fma(A3[4*r+3], B3[4*c+3], v3);
+            const float4 a0 = ((__local const float4*)lA)[ia0*4 + r];
+            const float4 b0 = ((__global const float4*)B)[bb0*4 + c];
+            const float4 a1 = ((__local const float4*)lA)[ia1*4 + r];
+            const float4 b1 = ((__global const float4*)B)[bb1*4 + c];
+            const float4 a2 = ((__local const float4*)lA)[ia2*4 + r];
+            const float4 b2 = ((__global const float4*)B)[bb2*4 + c];
+            const float4 a3 = ((__local const float4*)lA)[ia3*4 + r];
+            const float4 b3 = ((__global const float4*)B)[bb3*4 + c];
+            s0 = fma(a0.x, b0.x, s0);   q0 = fma(a1.x, b1.x, q0);
+            s1 = fma(a0.y, b0.y, s1);   q1 = fma(a1.y, b1.y, q1);
+            s2 = fma(a0.z, b0.z, s2);   q2 = fma(a1.z, b1.z, q2);
+            s3 = fma(a0.w, b0.w, s3);   q3 = fma(a1.w, b1.w, q3);
+            u0 = fma(a2.x, b2.x, u0);   v0 = fma(a3.x, b3.x, v0);
+            u1 = fma(a2.y, b2.y, u1);   v1 = fma(a3.y, b3.y, v1);
+            u2 = fma(a2.z, b2.z, u2);   v2 = fma(a3.z, b3.z, v2);
+            u3 = fma(a2.w, b2.w, u3);   v3 = fma(a3.w, b3.w, v3);
         }
         for(; t<t1; ++t){   // leftover terms (<4) into the s-quad
             const uint ia = plan_a_idx[t];
             const uint bb = plan_b_idx[t];
             if(ia >= na){ bad = true; break; }
-            __local const float* Ab = lA + ia*BS2;
-            __global const float* Bjk = B + bb*BS2;
-            s0 = fma(Ab[4*r+0], Bjk[4*c+0], s0);
-            s1 = fma(Ab[4*r+1], Bjk[4*c+1], s1);
-            s2 = fma(Ab[4*r+2], Bjk[4*c+2], s2);
-            s3 = fma(Ab[4*r+3], Bjk[4*c+3], s3);
+            const float4 av = ((__local const float4*)lA)[ia*4 + r];
+            const float4 bv = ((__global const float4*)B)[bb*4 + c];
+            s0 = fma(av.x, bv.x, s0);
+            s1 = fma(av.y, bv.y, s1);
+            s2 = fma(av.z, bv.z, s2);
+            s3 = fma(av.w, bv.w, s3);
         }
         s0 += q0 + u0 + v0; s1 += q1 + u1 + v1; s2 += q2 + u2 + v2; s3 += q3 + u3 + v3;
 #elif ACC8
@@ -562,26 +562,26 @@ __kernel void bsr4_spgemm_plan_Bsym(
             const uint ia0 = plan_a_idx[t];   const uint bb0 = plan_b_idx[t];
             const uint ia1 = plan_a_idx[t+1]; const uint bb1 = plan_b_idx[t+1];
             if(ia0 >= na || ia1 >= na){ bad = true; break; }
-            __local const float* A0 = lA + ia0*BS2;
-            __global const float* B0 = B + bb0*BS2;
-            __local const float* A1 = lA + ia1*BS2;
-            __global const float* B1 = B + bb1*BS2;
-            s0 = fma(A0[4*r+0], B0[4*c+0], s0);   q0 = fma(A1[4*r+0], B1[4*c+0], q0);
-            s1 = fma(A0[4*r+1], B0[4*c+1], s1);   q1 = fma(A1[4*r+1], B1[4*c+1], q1);
-            s2 = fma(A0[4*r+2], B0[4*c+2], s2);   q2 = fma(A1[4*r+2], B1[4*c+2], q2);
-            s3 = fma(A0[4*r+3], B0[4*c+3], s3);   q3 = fma(A1[4*r+3], B1[4*c+3], q3);
+            const float4 a0 = ((__local const float4*)lA)[ia0*4 + r];
+            const float4 b0 = ((__global const float4*)B)[bb0*4 + c];
+            const float4 a1 = ((__local const float4*)lA)[ia1*4 + r];
+            const float4 b1 = ((__global const float4*)B)[bb1*4 + c];
+            s0 = fma(a0.x, b0.x, s0);   q0 = fma(a1.x, b1.x, q0);
+            s1 = fma(a0.y, b0.y, s1);   q1 = fma(a1.y, b1.y, q1);
+            s2 = fma(a0.z, b0.z, s2);   q2 = fma(a1.z, b1.z, q2);
+            s3 = fma(a0.w, b0.w, s3);   q3 = fma(a1.w, b1.w, q3);
         }
         if(t<t1){   // odd term count: one leftover into the s-quad
             const uint ia = plan_a_idx[t];
             const uint bb = plan_b_idx[t];
             if(ia >= na){ bad = true; }
             else{
-                __local const float* Ab = lA + ia*BS2;
-                __global const float* Bjk = B + bb*BS2;
-                s0 = fma(Ab[4*r+0], Bjk[4*c+0], s0);
-                s1 = fma(Ab[4*r+1], Bjk[4*c+1], s1);
-                s2 = fma(Ab[4*r+2], Bjk[4*c+2], s2);
-                s3 = fma(Ab[4*r+3], Bjk[4*c+3], s3);
+                const float4 av = ((__local const float4*)lA)[ia*4 + r];
+                const float4 bv = ((__global const float4*)B)[bb*4 + c];
+                s0 = fma(av.x, bv.x, s0);
+                s1 = fma(av.y, bv.y, s1);
+                s2 = fma(av.z, bv.z, s2);
+                s3 = fma(av.w, bv.w, s3);
             }
         }
         s0 += q0; s1 += q1; s2 += q2; s3 += q3;
@@ -598,14 +598,13 @@ __kernel void bsr4_spgemm_plan_Bsym(
                 break;
             }
 
-            __local const float* Ab = lA + ia*BS2;
-            __global const float* Bjk = B + bb*BS2;
-
-            // C_ij[r,c] += sum_m A_ik[r,m] * B_jk[c,m]  (B_kj = B_jk^T)
-            s0 = fma(Ab[4*r+0], Bjk[4*c+0], s0);
-            s1 = fma(Ab[4*r+1], Bjk[4*c+1], s1);
-            s2 = fma(Ab[4*r+2], Bjk[4*c+2], s2);
-            s3 = fma(Ab[4*r+3], Bjk[4*c+3], s3);
+            // 16-byte aligned float4 loads (LDG.128 / LDS.128): C_ij[r,c] += sum_m A_ik[r,m] * B_jk[c,m]
+            const float4 av = ((__local const float4*)lA)[ia*4 + r];
+            const float4 bv = ((__global const float4*)B)[bb*4 + c];
+            s0 = fma(av.x, bv.x, s0);
+            s1 = fma(av.y, bv.y, s1);
+            s2 = fma(av.z, bv.z, s2);
+            s3 = fma(av.w, bv.w, s3);
         }
 #endif
 
@@ -1532,6 +1531,153 @@ __kernel void bsr4_symmetrize(
 
                 X[4*r+c] = v;
                 Y[4*c+r] = v;
+            }
+        }
+    }
+}
+
+
+// ============================================================================
+// FUSED PAIR-OWNER DMM UPDATE: K <- sym(K + step * (X + X^T - 2Y))
+// Replaces 5 separate elementwise kernels (copy X, sym, 2X-2Y, K+sG, sym K)
+// with one single memory pass (0.5*(K+K^T) + step*((X+X^T) - (Y+Y^T))).
+// One work-item owns pair (b, bt) with b <= bt -> zero races, zero atomics.
+// ============================================================================
+__kernel void bsr4_dmm_update(
+    const uint nblock,
+    __global const uint*  transpose_block,
+    const float           step,
+    __global const float* X,
+    __global const float* Y,
+    __global float*       K,
+    const uint            sk
+){
+    const uint b = get_global_id(0);
+    const size_t off = (size_t)get_global_id(1) * sk;
+    X += off; Y += off; K += off;
+    if(b >= nblock) return;
+    const uint bt = transpose_block[b];
+    if(b > bt) return;
+
+    __global const float* Xij = X + b*BS2;
+    __global const float* Xji = X + bt*BS2;
+    __global const float* Yij = Y + b*BS2;
+    __global const float* Yji = Y + bt*BS2;
+    __global float*       Kij = K + b*BS2;
+    __global float*       Kji = K + bt*BS2;
+
+    if(b == bt){
+        for(uint r=0; r<4; ++r){
+            Kij[4*r+r] = fma(step, 2.0f*(Xij[4*r+r] - Yij[4*r+r]), Kij[4*r+r]);
+            for(uint c=r+1; c<4; ++c){
+                const float g = (Xij[4*r+c] + Xij[4*c+r]) - (Yij[4*r+c] + Yij[4*c+r]);
+                const float v = fma(step, g, 0.5f*(Kij[4*r+c] + Kij[4*c+r]));
+                Kij[4*r+c] = v;
+                Kij[4*c+r] = v;
+            }
+        }
+    }else{
+        for(uint r=0; r<4; ++r){
+            for(uint c=0; c<4; ++c){
+                const float g = (Xij[4*r+c] + Xji[4*c+r]) - (Yij[4*r+c] + Yji[4*c+r]);
+                const float v = fma(step, g, 0.5f*(Kij[4*r+c] + Kji[4*c+r]));
+                Kij[4*r+c] = v;
+                Kji[4*c+r] = v;
+            }
+        }
+    }
+}
+
+
+// ============================================================================
+// FUSED PAIR-OWNER NEWTON-SCHULZ UPDATE: Z <- sym(2Z - Q) in-place.
+// Replaces 3 separate kernels (axpby 2Z-Q -> znew, symmetrize, copy znew->Z).
+// ============================================================================
+__kernel void bsr4_ns_update(
+    const uint nblock,
+    __global const uint*  transpose_block,
+    __global const float* Q,
+    __global float*       Z,
+    const uint            sz
+){
+    const uint b = get_global_id(0);
+    const size_t off = (size_t)get_global_id(1) * sz;
+    Q += off; Z += off;
+    if(b >= nblock) return;
+    const uint bt = transpose_block[b];
+    if(b > bt) return;
+
+    __global const float* Qij = Q + b*BS2;
+    __global const float* Qji = Q + bt*BS2;
+    __global float*       Zij = Z + b*BS2;
+    __global float*       Zji = Z + bt*BS2;
+
+    if(b == bt){
+        for(uint r=0; r<4; ++r){
+            Zij[4*r+r] = fma(2.0f, Zij[4*r+r], -Qij[4*r+r]);
+            for(uint c=r+1; c<4; ++c){
+                const float v = (Zij[4*r+c] + Zij[4*c+r]) - 0.5f*(Qij[4*r+c] + Qij[4*c+r]);
+                Zij[4*r+c] = v;
+                Zij[4*c+r] = v;
+            }
+        }
+    }else{
+        for(uint r=0; r<4; ++r){
+            for(uint c=0; c<4; ++c){
+                const float v = (Zij[4*r+c] + Zji[4*c+r]) - 0.5f*(Qij[4*r+c] + Qji[4*c+r]);
+                Zij[4*r+c] = v;
+                Zji[4*c+r] = v;
+            }
+        }
+    }
+}
+
+
+// ============================================================================
+// FUSED PAIR-OWNER MCWEENY + SYMMETRIZE: K <- sym(3Q - 2V).
+// Replaces bsr4_mcweeny + bsr4_symmetrize (2 passes -> 1 pass).
+// ============================================================================
+__kernel void bsr4_mcweeny_sym(
+    const uint nblock,
+    __global const uint*  transpose_block,
+    __global const float* Q,
+    __global const float* V,
+    __global float*       K,
+    const uint            sk
+){
+    const uint b = get_global_id(0);
+    const size_t off = (size_t)get_global_id(1) * sk;
+    Q += off; V += off; K += off;
+    if(b >= nblock) return;
+    const uint bt = transpose_block[b];
+    if(b > bt) return;
+
+    __global const float* Qij = Q + b*BS2;
+    __global const float* Qji = Q + bt*BS2;
+    __global const float* Vij = V + b*BS2;
+    __global const float* Vji = V + bt*BS2;
+    __global float*       Kij = K + b*BS2;
+    __global float*       Kji = K + bt*BS2;
+
+    if(b == bt){
+        for(uint r=0; r<4; ++r){
+            Kij[4*r+r] = fma(3.0f, Qij[4*r+r], -2.0f*Vij[4*r+r]);
+            for(uint c=r+1; c<4; ++c){
+                const float a = fma(3.0f, Qij[4*r+c], -2.0f*Vij[4*r+c]);
+                const float d = fma(3.0f, Qij[4*c+r], -2.0f*Vij[4*c+r]);
+                const float v = 0.5f*(a + d);
+                Kij[4*r+c] = v;
+                Kij[4*c+r] = v;
+            }
+        }
+    }else{
+        for(uint r=0; r<4; ++r){
+            for(uint c=0; c<4; ++c){
+                const float a = fma(3.0f, Qij[4*r+c], -2.0f*Vij[4*r+c]);
+                const float d = fma(3.0f, Qji[4*c+r], -2.0f*Vji[4*c+r]);
+                const float v = 0.5f*(a + d);
+                Kij[4*r+c] = v;
+                Kji[4*c+r] = v;
             }
         }
     }

@@ -459,6 +459,8 @@ Tiled Jacobi (`gpu_tiled_jacobi.cl`) already does f64 inner sweeps, compound 2×
 > **Topical audit:** `topical_audit/sparse_nanocrystal_vibrations.md`
 > **GPT-5.6 review:** `tasts/Sparse_Nanocrystal_Vibrations/Sparse_Nanocrystal_Vibrations.chat.md` line 2064+ (22 issues + 10-step plan)
 
+Experimental screened GPU Hessian response (complete masks, <=64 atoms): [plan and parity results](../tasts/Sparse_Nanocrystal_Vibrations/Hessian_Response.plan.md). No large-system speed claim.
+
 Goal: sparse GPU DFTB for vibrational calculations on 300–1000 atom Si/H
 nanocrystals. f32 GPU arithmetic, analytic forces, finite-difference Hessians,
 ~5% frequency accuracy, no pathological imaginary modes. Everything

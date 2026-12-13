@@ -22,6 +22,7 @@ pub mod bsr4;
 pub mod davidson;
 pub mod gpu_sparse;
 pub mod harness;
+pub mod response;
 pub mod scc;
 pub mod sparse_dftb;
 pub mod sparse_forces;

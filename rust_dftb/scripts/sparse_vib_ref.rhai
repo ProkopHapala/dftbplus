@@ -25,6 +25,10 @@ let r_z = if ztxt == "" { r_k } else { parse_float(ztxt) };
 print("mask  r_trunc=" + ftos(r_hs) + "  r_K=" + ftos(r_k) + "  r_Z=" + ftos(r_z));
 sparse_new_mask("mol", SK_DIR, r_hs, 0.3, r_k, r_z, 0.2, 1024.0);
 sparse_geom_mode("mol", "bold");
+if env("RUST_DFTB_VIB_RESPONSE") == "1" {
+    sparse_tc2_tol("mol", 1e-6);
+    sparse_ns_tol("mol", 1e-6);
+}
 let rms = sparse_scc("mol", 80, 1e-5);
 let e = sparse_eval("mol", true);
 print("center  E=" + ftos(e) + "  max|F|=" + ftos(sparse_max_force("mol")) + "  rms=" + ftos(rms));

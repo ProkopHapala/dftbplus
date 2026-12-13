@@ -15,8 +15,11 @@
 use nalgebra::{DMatrix, SymmetricEigen};
 use rust_dftb::methods::dftb::forces::{compute_forces_from_dw, Forces};
 use rust_dftb::methods::dftb::gamma::GammaTable;
+use rust_dftb::methods::sparse::bsr4::{build_full_mask, dense_matmul, Bsr4Matrix};
+use rust_dftb::methods::sparse::gpu_sparse::GpuBsrMatrix;
 use rust_dftb::methods::sparse::harness::{require_sih_sk_dir, require_sparse_gpu};
-use rust_dftb::methods::sparse::SparseDftb;
+use rust_dftb::methods::sparse::response::{IncidentResponse, TangentResponse};
+use rust_dftb::methods::sparse::{GeomStep, SparseDftb};
 use rust_dftb::qmqm::{
     Fragment, FragmentNeighborList, FragmentTemplate, MultiSystemSolver, SimpleMixer,
 };
@@ -266,6 +269,18 @@ fn mass_weighted(h: &DMatrix<f64>, masses: &[f64]) -> DMatrix<f64> {
     mw
 }
 
+fn gate_f_sih4_masses() -> [f64; 5] {
+    [28.0855, 1.00784, 1.00784, 1.00784, 1.00784]
+}
+
+fn sorted_freqs_cm(h: &DMatrix<f64>, masses: &[f64]) -> Vec<f64> {
+    eigs_of(&mass_weighted(&h_sym(h), masses))
+        .0
+        .into_iter()
+        .map(lambda_to_cm)
+        .collect()
+}
+
 fn write_hess_csv(path: &std::path::Path, h: &DMatrix<f64>, label: &str) {
     let mut f = std::fs::File::create(path)
         .unwrap_or_else(|e| panic!("Gate G: cannot write {}: {e}", path.display()));
@@ -511,4 +526,838 @@ fn test_gate_g_sih4_force_hessian_parity() {
         worst.0, worst.1
     );
     eprintln!("  Gate G: H_raw unsymmetrized; η_asym and ||ΔH|| printed. Awaiting USER confirmation; not marked done.");
+}
+
+fn require_cold_reference_env() {
+    for key in [
+        "RUST_DFTB_VIB_DMUPD",
+        "RUST_DFTB_VIB_LITE",
+        "RUST_DFTB_VIB_LINEAR",
+        "RUST_DFTB_WARM_K",
+    ] {
+        assert!(
+            std::env::var_os(key).is_none(),
+            "unset {key} for cold references"
+        );
+    }
+}
+
+#[test]
+fn test_gate_g_independent_response() {
+    let dir = require_sih_sk_dir();
+    let coords = gate_f_sih4_coords();
+    let species = vec!["Si".to_string(), "H".into(), "H".into(), "H".into(), "H".into()];
+    require_cold_reference_env();
+    let sk = load_sk_for_species(&dir, &species).expect("Gate G SK");
+    let mut eng = SparseDftb::new(sk, &dir, species, coords.clone()).expect("Gate G SiH4");
+    eng.set_geom_step(GeomStep::BoldXtrDmm);
+    eng.scc(80, 1e-5).expect("central SCC");
+    let f0 = eng.forces().expect("center forces").forces;
+    eng.snapshot_electronic_state().expect("central snapshot");
+
+    let mut previous: Vec<DMatrix<f64>> = Vec::new();
+    let mut worst = 0.0f64;
+    for h in [0.02, 0.01] {
+        let mut matrices = Vec::new();
+        for mode in ["cold", "fixed", "bold"] {
+            let raw = force_hessian(&coords, h, |xyz, a| {
+                eng.restore_central_state().expect("center restore");
+                eng.set_coords(xyz).expect("set displacement");
+                if mode != "bold" {
+                    eng.forget_projector();
+                }
+                let result = if mode == "fixed" {
+                    eng.scc_fixedq()
+                } else {
+                    eng.scc(80, 1e-5)
+                };
+                result.unwrap_or_else(|e| panic!("{mode} h={h} col={a}: {e}"));
+                eng.forces()
+                    .unwrap_or_else(|e| panic!("{mode} h={h} col={a} force: {e}"))
+                    .forces
+            });
+            assert!(
+                raw.iter().all(|x| x.is_finite()) && raw.norm() > 0.0,
+                "{mode} h={h} invalid response"
+            );
+            matrices.push(raw);
+        }
+        let freq = |m: &DMatrix<f64>| sorted_freqs_cm(m, &gate_f_sih4_masses());
+        let reference = freq(&matrices[0]);
+        for (i, m) in matrices.iter().enumerate() {
+            let rel = (m - &matrices[0]).norm() / matrices[0].norm();
+            let f = freq(m);
+            let rms = (f[6..]
+                .iter()
+                .zip(&reference[6..])
+                .map(|(x, y)| (x - y).powi(2))
+                .sum::<f64>()
+                / 9.0)
+                .sqrt();
+            let mode = ["cold", "fixed", "bold"][i];
+            for axis in 0..3 {
+                let j = (axis + 1) % 3;
+                let k = (axis + 2) % 3;
+                let mut t = nalgebra::DVector::<f64>::zeros(m.nrows());
+                let mut r = t.clone();
+                let mut df = t.clone();
+                for (a, x) in coords.iter().enumerate() {
+                    t[3 * a + axis] = 1.;
+                    r[3 * a + j] = -x[k];
+                    r[3 * a + k] = x[j];
+                    df[3 * a + j] = -f0[a][k];
+                    df[3 * a + k] = f0[a][j];
+                }
+                let tr = (m * &t).norm() / t.norm();
+                let rot = (m * &r + df).norm() / r.norm();
+                assert!(
+                    tr.is_finite() && rot.is_finite(),
+                    "{mode} axis={axis} h={h} tr={tr} rot={rot}"
+                );
+                eprintln!("{mode} axis={axis} h={h} translation={tr:e} rotation={rot:e}");
+            }
+            eprintln!(
+                "{mode} h={h} raw asym={:.5e} rel_vs_cold={rel:.5e} rms_cm={rms:.3} freq={f:.1?}",
+                eta_asym(m)
+            );
+            if !previous.is_empty() {
+                eprintln!(
+                    "{mode} relative step change={:.5e}",
+                    (m - &previous[i]).norm() / m.norm()
+                );
+            }
+            if i == 2 {
+                worst = worst.max(rel).max(eta_asym(m));
+            }
+        }
+        previous = matrices;
+    }
+    assert!(
+        worst < 0.05,
+        "Gate G bold vs cold raw Frobenius/asymmetry worst={worst:e}"
+    );
+}
+
+#[test]
+#[ignore]
+fn test_response_locality() {
+    let xyz_path = std::env::var("RUST_DFTB_XYZ").expect("set RUST_DFTB_XYZ for response locality");
+    let mol = rust_dftb::parse_xyz(&xyz_path)
+        .unwrap_or_else(|e| panic!("response locality parse {xyz_path}: {e}"));
+    assert!(
+        mol.coords.len() <= 64,
+        "response locality n_atom={} > 64",
+        mol.coords.len()
+    );
+    require_cold_reference_env();
+    let dir = require_sih_sk_dir();
+    let species = mol.species.clone();
+    let coords = mol.coords.clone();
+    let sk = load_sk_for_species(&dir, &species).expect("response locality SK");
+    let mut eng = SparseDftb::new(sk, &dir, species, coords.clone()).expect("response locality engine");
+    eng.scc(80, 1e-5).expect("response locality central SCC");
+    eng.snapshot_electronic_state()
+        .expect("response locality central snapshot");
+
+    let atom_spec = std::env::var("RUST_DFTB_RESPONSE_ATOMS")
+        .expect("set comma-separated zero-based RUST_DFTB_RESPONSE_ATOMS");
+    let moved_atoms: Vec<usize> = atom_spec
+        .split(',')
+        .map(|s| {
+            s.trim()
+                .parse::<usize>()
+                .unwrap_or_else(|e| panic!("bad RUST_DFTB_RESPONSE_ATOMS entry '{s}': {e}"))
+        })
+        .collect();
+    assert!(
+        !moved_atoms.is_empty(),
+        "RUST_DFTB_RESPONSE_ATOMS must not be empty"
+    );
+    for &moved in &moved_atoms {
+        assert!(
+            moved < coords.len(),
+            "moved atom {moved} outside n_atom={}",
+            coords.len()
+        );
+    }
+
+    for moved in moved_atoms {
+        for fixed in [true, false] {
+            let mut eval = |sign: f64| {
+                let mut xyz = coords.clone();
+                xyz[moved][0] += sign * 0.02;
+                eng.restore_central_state().unwrap_or_else(|e| {
+                    panic!("locality moved={moved} fixed={fixed} sign={sign} restore: {e}")
+                });
+                eng.set_coords(&xyz).unwrap_or_else(|e| {
+                    panic!("locality moved={moved} fixed={fixed} sign={sign} set_coords: {e}")
+                });
+                eng.forget_projector();
+                if fixed {
+                    eng.scc_fixedq().unwrap_or_else(|e| {
+                        panic!("locality moved={moved} fixed={fixed} sign={sign} fixedq: {e}")
+                    });
+                } else {
+                    eng.scc(80, 1e-5).unwrap_or_else(|e| {
+                        panic!("locality moved={moved} fixed={fixed} sign={sign} scc: {e}")
+                    });
+                }
+                let (f, w, q) = eng.response_diagnostics().unwrap_or_else(|e| {
+                    panic!("locality moved={moved} fixed={fixed} sign={sign} diagnostics: {e}")
+                });
+                (
+                    [
+                        eng.h_bsr()
+                            .unwrap_or_else(|e| panic!("locality moved={moved} fixed={fixed} sign={sign} H: {e}"))
+                            .clone(),
+                        eng.s_bsr()
+                            .unwrap_or_else(|e| panic!("locality moved={moved} fixed={fixed} sign={sign} S: {e}"))
+                            .clone(),
+                        eng.k_bsr().unwrap_or_else(|e| {
+                            panic!("locality moved={moved} fixed={fixed} sign={sign} K: {e}")
+                        }),
+                        w,
+                    ],
+                    q,
+                    f.forces,
+                )
+            };
+            let plus = eval(1.0);
+            let minus = eval(-1.0);
+
+            let dist: Vec<f64> = coords
+                .iter()
+                .map(|x| {
+                    (0..3)
+                        .map(|c| (x[c] - coords[moved][c]).powi(2))
+                        .sum::<f64>()
+                        .sqrt()
+                })
+                .collect();
+            let mut bins = vec![
+                [0.0f64; 6];
+                dist.iter().copied().fold(0., f64::max).ceil() as usize + 1
+            ];
+            let mut totals = [0.0f64; 6];
+            for (l, (p, m)) in plus.0.iter().zip(&minus.0).enumerate() {
+                assert_eq!(p.row_ptr, m.row_ptr);
+                assert_eq!(p.col_idx, m.col_idx);
+                for i in 0..coords.len() {
+                    for b in p.row_ptr[i] as usize..p.row_ptr[i + 1] as usize {
+                        let j = p.col_idx[b] as usize;
+                        for lane in 16 * b..16 * b + 16 {
+                            let v = (p.values[lane] as f64 - m.values[lane] as f64) / 0.04;
+                            if l < 2 && i != moved && j != moved {
+                                assert_eq!(
+                                    v, 0.,
+                                    "bare perturbation outside incident blocks moved={moved} i={i} j={j} lane={lane}"
+                                );
+                            }
+                            bins[dist[i].max(dist[j]).ceil() as usize][l] += v * v;
+                            totals[l] += v * v;
+                        }
+                    }
+                }
+            }
+            for i in 0..coords.len() {
+                let b = dist[i].ceil() as usize;
+                let q = (plus.1[i] - minus.1[i]) / 0.04;
+                let f = (0..3)
+                    .map(|c| ((plus.2[i][c] - minus.2[i][c]) / 0.04).powi(2))
+                    .sum::<f64>();
+                bins[b][4] += q * q;
+                totals[4] += q * q;
+                bins[b][5] += f;
+                totals[5] += f;
+            }
+            assert!(
+                totals.iter().all(|x| x.is_finite() && *x > 0.),
+                "moved={moved} fixed={fixed} totals={totals:?}"
+            );
+            eprintln!(
+                "locality moved={moved} fixed={fixed} norms H0 S K W q_out F {:?}",
+                totals.map(f64::sqrt)
+            );
+            let mut tail = [0.0; 6];
+            for (r, bin) in bins.iter().enumerate().rev() {
+                let fraction: [f64; 6] = std::array::from_fn(|l| tail[l] / totals[l]);
+                eprintln!("outside {r} A: {fraction:.5?}");
+                for l in 0..6 {
+                    tail[l] += bin[l];
+                }
+            }
+            for l in 0..6 {
+                assert!(
+                    (tail[l] - totals[l]).abs() <= 1e-12 * totals[l],
+                    "binning mismatch {l} {tail:?} {totals:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_incident_response() {
+    require_cold_reference_env();
+    let dir = require_sih_sk_dir();
+    let coords = gate_f_sih4_coords();
+    let species = vec!["Si".to_string(), "H".into(), "H".into(), "H".into(), "H".into()];
+    let sk = load_sk_for_species(&dir, &species).expect("incident response SK");
+    let mut eng = SparseDftb::new(sk, &dir, species, coords.clone()).expect("incident response SiH4");
+    eng.scc(80, 1e-5).expect("incident response central SCC");
+    eng.snapshot_electronic_state()
+        .expect("incident response central snapshot");
+
+    let n_atom = coords.len();
+    let n = 4 * n_atom;
+    let mask = build_full_mask(n_atom);
+    let z0 = eng.z_bsr().expect("central Z");
+    let h0 = eng.h_bsr().expect("central bare H").clone();
+    let z0_dense = z0.to_dense();
+    let h0_dense = h0.to_dense();
+    let b0_dense = dense_matmul(n, &z0_dense, &h0_dense);
+    let z0_full = Bsr4Matrix::from_dense(n_atom, &z0_dense, &mask).expect("central Z full BSR");
+    let b0_full = Bsr4Matrix::from_dense(n_atom, &b0_dense, &mask).expect("central B full BSR");
+    let (ds_dev, dh_dev, out_dev, primitive) = {
+        let gpu = eng.gpu();
+        let z_dev = GpuBsrMatrix::from_host(gpu, &z0_full).expect("upload Z");
+        let b_dev = GpuBsrMatrix::from_host(gpu, &b0_full).expect("upload B");
+        let ds_dev = GpuBsrMatrix::zero(gpu, &z_dev.struct_).expect("dS device");
+        let dh_dev = GpuBsrMatrix::zero(gpu, &z_dev.struct_).expect("dH device");
+        let out_dev = GpuBsrMatrix::zero(gpu, &z_dev.struct_).expect("dB device");
+        let primitive = IncidentResponse::new(gpu, &z_dev, &b_dev, &ds_dev, &dh_dev, &out_dev)
+            .expect("incident response primitive");
+        (ds_dev, dh_dev, out_dev, primitive)
+    };
+
+    fn displaced_state(
+        eng: &mut SparseDftb,
+        coords: &[[f64; 3]],
+        moved: usize,
+        step: f64,
+        sign: f64,
+    ) -> (Bsr4Matrix, Bsr4Matrix, Bsr4Matrix) {
+        let mut xyz = coords.to_vec();
+        xyz[moved][0] += sign * step;
+        eng.restore_central_state().unwrap_or_else(|e| {
+            panic!("incident moved={moved} h={step} sign={sign} restore: {e}")
+        });
+        eng.set_coords(&xyz).unwrap_or_else(|e| {
+            panic!("incident moved={moved} h={step} sign={sign} set_coords: {e}")
+        });
+        eng.forget_projector();
+        eng.scc_fixedq().unwrap_or_else(|e| {
+            panic!("incident moved={moved} h={step} sign={sign} fixedq: {e}")
+        });
+        let z = eng.z_bsr().unwrap_or_else(|e| {
+            panic!("incident moved={moved} h={step} sign={sign} Z: {e}")
+        });
+        let h = eng
+            .h_bsr()
+            .unwrap_or_else(|e| panic!("incident moved={moved} h={step} sign={sign} H: {e}"))
+            .clone();
+        let s = eng
+            .s_bsr()
+            .unwrap_or_else(|e| panic!("incident moved={moved} h={step} sign={sign} S: {e}"))
+            .clone();
+        (z, h, s)
+    }
+
+    let fd_bare = |plus: &Bsr4Matrix,
+                   minus: &Bsr4Matrix,
+                   step: f64,
+                   moved: usize,
+                   label: &str|
+     -> (Bsr4Matrix, Vec<f32>) {
+        let pd = plus.to_dense();
+        let md = minus.to_dense();
+        for i in 0..n_atom {
+            for j in 0..n_atom {
+                if i == moved || j == moved {
+                    continue;
+                }
+                for r in 0..4 {
+                    for c in 0..4 {
+                        let x = (i * 4 + r) * n + j * 4 + c;
+                        assert_eq!(
+                            pd[x] - md[x],
+                            0.0,
+                            "{label} non-incident response moved={moved} i={i} j={j} r={r} c={c}"
+                        );
+                    }
+                }
+            }
+        }
+        let deriv: Vec<f32> = pd
+            .iter()
+            .zip(&md)
+            .map(|(p, m)| (*p - *m) / ((2.0 * step) as f32))
+            .collect();
+        (
+            Bsr4Matrix::from_dense(n_atom, &deriv, &mask)
+                .unwrap_or_else(|e| panic!("{label} derivative BSR: {e}")),
+            deriv,
+        )
+    };
+    let rel_err = |a: &[f32], b: &[f32]| {
+        let num = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (*x as f64 - *y as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let den = b
+            .iter()
+            .map(|x| (*x as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        num / den
+    };
+
+    for moved in [0usize, 1] {
+        for step in [0.02f64, 0.01] {
+            let (zp, hp, sp) = displaced_state(&mut eng, &coords, moved, step, 1.0);
+            let (zm, hm, sm) = displaced_state(&mut eng, &coords, moved, step, -1.0);
+            let (ds_bsr, ds_dense) = fd_bare(&sp, &sm, step, moved, "dS");
+            let (dh_bsr, dh_dense) = fd_bare(&hp, &hm, step, moved, "dH");
+            let gpu_dense = {
+                let gpu = eng.gpu();
+                ds_dev
+                    .upload_values(gpu, &ds_bsr.values)
+                    .expect("upload dS derivative");
+                dh_dev
+                    .upload_values(gpu, &dh_bsr.values)
+                    .expect("upload dH derivative");
+                primitive.apply(moved).expect("apply incident response");
+                out_dev
+                    .to_host(gpu)
+                    .expect("read incident response")
+                    .to_dense()
+            };
+            assert!(
+                gpu_dense.iter().all(|x| x.is_finite()),
+                "incident moved={moved} h={step} non-finite GPU response"
+            );
+
+            let ds_b = dense_matmul(n, &ds_dense, &b0_dense);
+            let mut rhs = dh_dense.clone();
+            for (x, v) in rhs.iter_mut().zip(&ds_b) {
+                *x -= v;
+            }
+            let linear = dense_matmul(n, &z0_dense, &rhs);
+            let err_linear = rel_err(&gpu_dense, &linear);
+
+            let zp_dense = zp.to_dense();
+            let hp_dense = hp.to_dense();
+            let zm_dense = zm.to_dense();
+            let hm_dense = hm.to_dense();
+            let bp = dense_matmul(n, &zp_dense, &hp_dense);
+            let bm = dense_matmul(n, &zm_dense, &hm_dense);
+            let bfd: Vec<f32> = bp
+                .iter()
+                .zip(&bm)
+                .map(|(p, m)| (*p - *m) / ((2.0 * step) as f32))
+                .collect();
+            let err_fd = rel_err(&gpu_dense, &bfd);
+            eprintln!(
+                "incident moved={moved} h={step} linear={err_linear:e} fd={err_fd:e}"
+            );
+            assert!(
+                err_linear < 1e-5,
+                "incident moved={moved} h={step} primitive linear error {err_linear:e}"
+            );
+            assert!(
+                err_fd < 0.005,
+                "incident moved={moved} h={step} finite-difference error {err_fd:e}"
+            );
+        }
+    }
+}
+
+fn check_tangent_response(screened: bool) {
+    require_cold_reference_env();
+    let dir = require_sih_sk_dir();
+    let coords = gate_f_sih4_coords();
+    let species = vec!["Si".to_string(), "H".into(), "H".into(), "H".into(), "H".into()];
+    let sk = load_sk_for_species(&dir, &species).expect("tangent response SK");
+    let mut eng = SparseDftb::new(sk, &dir, species, coords.clone()).expect("tangent response SiH4");
+    eng.set_tc2_tol(1e-6);
+    eng.set_ns_tol(1e-6);
+    eng.scc(80, 1e-5).expect("tangent response central SCC");
+    let v0 = eng.last_energy().v.clone();
+    let z0 = eng.z_bsr().expect("tangent central Z");
+    let s0 = eng.s_bsr().expect("tangent central S").clone();
+    let k0 = eng.k_bsr().expect("tangent central K");
+    let hscc0 = eng.hscc_bsr().expect("tangent central H_scc");
+    let xyzu0 = eng.response_xyzu().to_vec();
+    let norb0 = eng.atom_n_orb().to_vec();
+    eng.snapshot_electronic_state()
+        .expect("tangent response central snapshot");
+    let mut tangent = {
+        let gpu = eng.gpu();
+        TangentResponse::new(gpu, &z0, &s0, &k0, &hscc0).expect("tangent response workspace")
+    };
+
+    fn fixedq_state(
+        eng: &mut SparseDftb,
+        coords: &[[f64; 3]],
+        moved: usize,
+        sign: f64,
+    ) -> (Bsr4Matrix, Bsr4Matrix, Bsr4Matrix, Bsr4Matrix, Bsr4Matrix, Vec<f64>) {
+        let mut xyz = coords.to_vec();
+        xyz[moved][0] += sign * 0.01;
+        eng.restore_central_state().unwrap_or_else(|e| {
+            panic!("tangent moved={moved} sign={sign} restore: {e}")
+        });
+        eng.set_coords(&xyz).unwrap_or_else(|e| {
+            panic!("tangent moved={moved} sign={sign} set_coords: {e}")
+        });
+        eng.forget_projector();
+        eng.scc_fixedq().unwrap_or_else(|e| {
+            panic!("tangent moved={moved} sign={sign} fixedq: {e}")
+        });
+        let h0 = eng
+            .h_bsr()
+            .unwrap_or_else(|e| panic!("tangent moved={moved} sign={sign} H0: {e}"))
+            .clone();
+        let s = eng
+            .s_bsr()
+            .unwrap_or_else(|e| panic!("tangent moved={moved} sign={sign} S: {e}"))
+            .clone();
+        let hscc = eng
+            .hscc_bsr()
+            .unwrap_or_else(|e| panic!("tangent moved={moved} sign={sign} H_scc: {e}"));
+        let k = eng
+            .k_bsr()
+            .unwrap_or_else(|e| panic!("tangent moved={moved} sign={sign} K: {e}"));
+        let (_forces, w, qout) = eng
+            .response_diagnostics()
+            .unwrap_or_else(|e| panic!("tangent moved={moved} sign={sign} W: {e}"));
+        (h0, s, hscc, k, w, qout)
+    }
+
+    fn cold_scc_state(
+        eng: &mut SparseDftb,
+        coords: &[[f64; 3]],
+        moved: usize,
+        sign: f64,
+    ) -> (Bsr4Matrix, Bsr4Matrix, Vec<f64>) {
+        let mut xyz = coords.to_vec();
+        xyz[moved][0] += sign * 0.01;
+        eng.restore_central_state().unwrap_or_else(|e| {
+            panic!("screened reference moved={moved} sign={sign} restore: {e}")
+        });
+        eng.set_coords(&xyz).unwrap_or_else(|e| {
+            panic!("screened reference moved={moved} sign={sign} set_coords: {e}")
+        });
+        eng.forget_projector();
+        eng.scc(80, 1e-6).unwrap_or_else(|e| {
+            panic!("screened reference moved={moved} sign={sign} SCC: {e}")
+        });
+        let k = eng
+            .k_bsr()
+            .unwrap_or_else(|e| panic!("screened reference moved={moved} sign={sign} K: {e}"));
+        let (_forces, w, qout) = eng
+            .response_diagnostics()
+            .unwrap_or_else(|e| panic!("screened reference moved={moved} sign={sign} W: {e}"));
+        (k, w, qout)
+    }
+
+    fn derivative(plus: &Bsr4Matrix, minus: &Bsr4Matrix, label: &str) -> Bsr4Matrix {
+        assert_eq!(plus.row_ptr, minus.row_ptr, "{label} row_ptr mismatch");
+        assert_eq!(plus.col_idx, minus.col_idx, "{label} col_idx mismatch");
+        assert_eq!(plus.values.len(), minus.values.len(), "{label} values mismatch");
+        let mut out = plus.clone();
+        for (o, (p, m)) in out.values.iter_mut().zip(plus.values.iter().zip(&minus.values)) {
+            *o = (*p - *m) / 0.02;
+        }
+        assert!(
+            out.values.iter().all(|x| x.is_finite()),
+            "{label} non-finite derivative"
+        );
+        out
+    }
+
+    fn shifted_incident(dh0: &Bsr4Matrix, ds: &Bsr4Matrix, v0: &[f64]) -> Bsr4Matrix {
+        assert_eq!(dh0.row_ptr, ds.row_ptr, "dH0/dS row_ptr mismatch");
+        assert_eq!(dh0.col_idx, ds.col_idx, "dH0/dS col_idx mismatch");
+        let mut out = dh0.clone();
+        for i in 0..dh0.n_atom {
+            for b in dh0.row_ptr[i] as usize..dh0.row_ptr[i + 1] as usize {
+                let j = dh0.col_idx[b] as usize;
+                let shift = (0.5 * (v0[i] + v0[j])) as f32;
+                for lane in 16 * b..16 * b + 16 {
+                    out.values[lane] = dh0.values[lane] + shift * ds.values[lane];
+                }
+            }
+        }
+        out
+    }
+
+    fn subtract(a: &Bsr4Matrix, b: &Bsr4Matrix, label: &str) -> Bsr4Matrix {
+        assert_eq!(a.row_ptr, b.row_ptr, "{label} row_ptr mismatch");
+        assert_eq!(a.col_idx, b.col_idx, "{label} col_idx mismatch");
+        let mut out = a.clone();
+        for (o, (x, y)) in out.values.iter_mut().zip(a.values.iter().zip(&b.values)) {
+            *o = *x - *y;
+        }
+        out
+    }
+
+    fn rel_values(a: &Bsr4Matrix, b: &Bsr4Matrix) -> f64 {
+        assert_eq!(a.values.len(), b.values.len(), "relative-norm mask mismatch");
+        let num = a
+            .values
+            .iter()
+            .zip(&b.values)
+            .map(|(x, y)| (*x as f64 - *y as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let den = b
+            .values
+            .iter()
+            .map(|x| (*x as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        num / den
+    }
+
+    fn atom_charges_bsr(m: &Bsr4Matrix, norb: &[u8]) -> Vec<f64> {
+        assert_eq!(m.n_atom, norb.len(), "dP/norb length mismatch");
+        let mut out = vec![0.0; m.n_atom];
+        for (i, q) in out.iter_mut().enumerate() {
+            let row = m.row_ptr[i] as usize..m.row_ptr[i + 1] as usize;
+            let b = row
+                .clone()
+                .find(|&b| m.col_idx[b] as usize == i)
+                .unwrap_or_else(|| panic!("atom_charges_bsr missing diagonal atom {i}"));
+            let mut tr = 0.0;
+            for r in 0..norb[i] as usize {
+                tr += m.values[16 * b + r * 4 + r] as f64;
+            }
+            *q = 2.0 * tr;
+        }
+        out
+    }
+
+    fn vec_derivative(plus: &[f64], minus: &[f64]) -> Vec<f64> {
+        assert_eq!(plus.len(), minus.len(), "q_out derivative length mismatch");
+        plus.iter().zip(minus).map(|(p, m)| (p - m) / 0.02).collect()
+    }
+
+    fn rel_vec(a: &[f64], b: &[f64]) -> f64 {
+        assert_eq!(a.len(), b.len(), "relative vector length mismatch");
+        let num: f64 = a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum();
+        let den: f64 = b.iter().map(|x| x.powi(2)).sum();
+        num.sqrt() / den.sqrt()
+    }
+
+    fn dense_norm(x: &[f32]) -> f64 {
+        x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt()
+    }
+
+    let n = 4 * coords.len();
+    let k0_dense = k0.to_dense();
+    let s0_dense = s0.to_dense();
+    let p0_dense = dense_matmul(n, &k0_dense, &s0_dense);
+    for moved in [0usize, 1] {
+        let plus = fixedq_state(&mut eng, &coords, moved, 1.0);
+        let minus = fixedq_state(&mut eng, &coords, moved, -1.0);
+        let dh0 = derivative(&plus.0, &minus.0, "dH0");
+        let ds = derivative(&plus.1, &minus.1, "dS");
+        let dhscc = derivative(&plus.2, &minus.2, "dH_scc fixedq input");
+        let (dk_ref, dw_ref, dq_ref) = if screened {
+            let plus_ref = cold_scc_state(&mut eng, &coords, moved, 1.0);
+            let minus_ref = cold_scc_state(&mut eng, &coords, moved, -1.0);
+            (
+                derivative(&plus_ref.0, &minus_ref.0, "screened dK reference"),
+                derivative(&plus_ref.1, &minus_ref.1, "screened dW reference"),
+                vec_derivative(&plus_ref.2, &minus_ref.2),
+            )
+        } else {
+            (
+                derivative(&plus.3, &minus.3, "fixedq dK reference"),
+                derivative(&plus.4, &minus.4, "fixedq dW reference"),
+                vec_derivative(&plus.5, &minus.5),
+            )
+        };
+        let dh = shifted_incident(&dh0, &ds, &v0);
+        let field = subtract(&dhscc, &dh, "dH field");
+        assert!(
+            dh.values.iter().all(|x| x.is_finite()) && field.values.iter().all(|x| x.is_finite()),
+            "tangent moved={moved} non-finite input derivative"
+        );
+
+        let (iterations, dk_pred, dp_pred, dw_pred) = {
+            let gpu = eng.gpu();
+            let iterations = if screened {
+                tangent
+                    .solve_screened(gpu, moved, &ds, &dh, &field, &xyzu0, &norb0)
+                    .unwrap_or_else(|e| panic!("screened tangent moved={moved} solve: {e}"))
+            } else {
+                tangent
+                    .solve(gpu, moved, &ds, &dh, &field)
+                    .unwrap_or_else(|e| panic!("tangent moved={moved} solve: {e}"))
+            };
+            let dk_pred = tangent.dk().to_host(gpu).expect("read tangent dK");
+            let dp_pred = tangent.dp().to_host(gpu).expect("read tangent dP");
+            let dw_pred = tangent.dw().to_host(gpu).expect("read tangent dW");
+            (iterations, dk_pred, dp_pred, dw_pred)
+        };
+        for (name, m) in [("dK", &dk_pred), ("dP", &dp_pred), ("dW", &dw_pred)] {
+            assert!(
+                m.values.iter().all(|x| x.is_finite()),
+                "tangent moved={moved} non-finite predicted {name}"
+            );
+        }
+        let err_k = rel_values(&dk_pred, &dk_ref);
+        let err_w = rel_values(&dw_pred, &dw_ref);
+        let dq_pred = atom_charges_bsr(&dp_pred, &norb0);
+        assert!(
+            dq_pred.iter().all(|x| x.is_finite()) && dq_ref.iter().all(|x| x.is_finite()),
+            "tangent moved={moved} non-finite charge response pred={dq_pred:?} ref={dq_ref:?}"
+        );
+        let charge: f64 = dq_pred.iter().sum();
+        let err_q = rel_vec(&dq_pred, &dq_ref);
+        let dp_dense = dp_pred.to_dense();
+        let dk_dense = dk_pred.to_dense();
+        let dp_k = dense_matmul(n, &dp_dense, &k0_dense);
+        let p_dk = dense_matmul(n, &p0_dense, &dk_dense);
+        let lin: Vec<f32> = dp_k
+            .iter()
+            .zip(&p_dk)
+            .zip(&dk_dense)
+            .map(|((a, b), x)| *a + *b - *x)
+            .collect();
+        let idem = dense_norm(&lin) / dense_norm(&dk_dense);
+        let field_norm = field
+            .values
+            .iter()
+            .map(|x| (*x as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        eprintln!(
+            "tangent screened={screened} moved={moved} iterations={iterations} dK={err_k:e} dW={err_w:e} dq={err_q:e} charge={charge:e} idem={idem:e} field_norm={field_norm:e}"
+        );
+        assert!(
+            err_k < 0.01,
+            "tangent moved={moved} dK relative error {err_k:e}"
+        );
+        assert!(
+            err_w < 0.01,
+            "tangent moved={moved} dW relative error {err_w:e}"
+        );
+        assert!(
+            charge.abs() < 1e-4,
+            "tangent moved={moved} charge derivative {charge:e}"
+        );
+        assert!(
+            err_q < 0.01,
+            "tangent moved={moved} charge-response relative error {err_q:e} pred={dq_pred:?} ref={dq_ref:?}"
+        );
+        assert!(
+            idem < 1e-4,
+            "tangent moved={moved} linearized idempotency {idem:e}"
+        );
+    }
+}
+
+#[test]
+fn test_tangent_response() {
+    check_tangent_response(false);
+}
+
+#[test]
+fn test_screened_response() {
+    check_tangent_response(true);
+}
+
+#[test]
+fn test_response_force_columns() {
+    require_cold_reference_env();
+    let dir = require_sih_sk_dir();
+    let coords = gate_f_sih4_coords();
+    let species = vec!["Si".to_string(), "H".into(), "H".into(), "H".into(), "H".into()];
+    let sk = load_sk_for_species(&dir, &species).expect("response force SK");
+    let mut eng = SparseDftb::new(sk, &dir, species, coords.clone()).expect("response force SiH4");
+    eng.set_tc2_tol(1e-6);
+    eng.set_ns_tol(1e-6);
+    eng.scc(80, 1e-5).expect("response force central SCC");
+    let n3 = 3 * coords.len();
+    let masses = gate_f_sih4_masses();
+
+    fn restore_center(eng: &mut SparseDftb, coords: &[[f64; 3]], mode: &str, when: &str) {
+        eng.restore_central_state()
+            .unwrap_or_else(|e| panic!("response force {mode} {when} restore: {e}"));
+        eng.set_coords(coords)
+            .unwrap_or_else(|e| panic!("response force {mode} {when} set_coords: {e}"));
+        eng.forget_projector();
+        eng.scc(80, 1e-5)
+            .unwrap_or_else(|e| panic!("response force {mode} {when} center SCC: {e}"));
+    }
+
+    for screened in [true, false] {
+        let mode = if screened { "screened" } else { "fixed" };
+        let mut out = vec![0.0; n3 * n3];
+        eng.response_hessian_into(0.02, n3, screened, &mut out)
+            .unwrap_or_else(|e| panic!("response force {mode}: {e}"));
+        let raw = DMatrix::from_row_slice(n3, n3, &out);
+        assert!(
+            raw.iter().all(|x| x.is_finite()) && raw.norm() > 0.0,
+            "response force {mode}: invalid raw Hessian"
+        );
+        restore_center(&mut eng, &coords, mode, "post-response");
+
+        let reference = force_hessian(&coords, 0.02, |xyz, a| {
+            eng.restore_central_state()
+                .unwrap_or_else(|e| panic!("response force {mode} ref col={a} restore: {e}"));
+            eng.set_coords(xyz)
+                .unwrap_or_else(|e| panic!("response force {mode} ref col={a} set_coords: {e}"));
+            eng.forget_projector();
+            let result = if screened {
+                eng.scc(80, 1e-5)
+            } else {
+                eng.scc_fixedq()
+            };
+            result.unwrap_or_else(|e| panic!("response force {mode} ref col={a} solve: {e}"));
+            eng.forces()
+                .unwrap_or_else(|e| panic!("response force {mode} ref col={a} forces: {e}"))
+                .forces
+        });
+
+        restore_center(&mut eng, &coords, mode, "post-reference");
+
+        let rel = (&raw - &reference).norm() / reference.norm();
+        let asym = eta_asym(&raw);
+        let f_raw = sorted_freqs_cm(&raw, &masses);
+        let f_ref = sorted_freqs_cm(&reference, &masses);
+        let rms = (f_raw[6..]
+            .iter()
+            .zip(&f_ref[6..])
+            .map(|(x, y)| (x - y).powi(2))
+            .sum::<f64>()
+            / (f_raw.len() - 6) as f64)
+            .sqrt();
+        let maxsoft = f_raw[..6].iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+        let maxsoft_ref = f_ref[..6].iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+        eprintln!(
+            "response force {mode}: rel={rel:.6e} asym={asym:.6e} rms_modes7_15={rms:.6e} cm maxabs_first6={maxsoft:.6e} ref_maxabs_first6={maxsoft_ref:.6e} freq_raw={f_raw:.3?} freq_ref={f_ref:.3?}"
+        );
+        assert!(
+            rel < 0.005,
+            "response force {mode}: relative Hessian error {rel:e}"
+        );
+        assert!(
+            asym < 0.005,
+            "response force {mode}: Hessian asymmetry {asym:e}"
+        );
+        assert!(
+            rms < 2.0,
+            "response force {mode}: modes 7..15 RMS frequency error {rms:e} cm-1"
+        );
+        assert!(
+            maxsoft < 60.0,
+            "response force {mode}: maximum first-six frequency magnitude {maxsoft:e} cm-1"
+        );
+    }
 }

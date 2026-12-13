@@ -344,6 +344,9 @@ pub struct SparseBsr4Gpu {
     k_mcweeny: Kernel,
     k_tc2: Kernel,
     k_symmetrize: Kernel,
+    k_dmm_update: Kernel,
+    k_ns_update: Kernel,
+    k_mcweeny_sym: Kernel,
     k_mulliken_ks: Kernel,
     k_trace_partial: Kernel,
     k_reduce: Kernel,
@@ -1080,6 +1083,39 @@ impl SparseBsr4Gpu {
             b.arg(&dummy_f32);
             b.build().map_err(map_ocl_err)?
         };
+        let k_dmm_update = {
+            let mut b = Kernel::builder();
+            b.program(&program).name("bsr4_dmm_update").queue(queue.clone());
+            b.arg(0u32);
+            b.arg(&dummy_u32);
+            b.arg(0.0f32);
+            b.arg(&dummy_f32);
+            b.arg(&dummy_f32);
+            b.arg(&dummy_f32);
+            b.arg(0u32);
+            b.build().map_err(map_ocl_err)?
+        };
+        let k_ns_update = {
+            let mut b = Kernel::builder();
+            b.program(&program).name("bsr4_ns_update").queue(queue.clone());
+            b.arg(0u32);
+            b.arg(&dummy_u32);
+            b.arg(&dummy_f32);
+            b.arg(&dummy_f32);
+            b.arg(0u32);
+            b.build().map_err(map_ocl_err)?
+        };
+        let k_mcweeny_sym = {
+            let mut b = Kernel::builder();
+            b.program(&program).name("bsr4_mcweeny_sym").queue(queue.clone());
+            b.arg(0u32);
+            b.arg(&dummy_u32);
+            b.arg(&dummy_f32);
+            b.arg(&dummy_f32);
+            b.arg(&dummy_f32);
+            b.arg(0u32);
+            b.build().map_err(map_ocl_err)?
+        };
 
         let _ = gws_spgemm;
         let _ = gws_elem;
@@ -1098,6 +1134,9 @@ impl SparseBsr4Gpu {
             k_mcweeny,
             k_tc2,
             k_symmetrize,
+            k_dmm_update,
+            k_ns_update,
+            k_mcweeny_sym,
             k_mulliken_ks,
             k_trace_partial,
             k_reduce,
@@ -3233,6 +3272,85 @@ impl SparseBsr4Gpu {
         unsafe {
             k.cmd()
                 .global_work_size(ocl::SpatialDims::Two(nblock, batch))
+                .enq()
+                .map_err(map_ocl_err)?;
+        }
+        Ok(())
+    }
+
+    /// Fused pair-owner DMM update: `K ← sym(K + step·(X + Xᵀ − 2Y))` in one pass.
+    pub fn dmm_update_batch(
+        &self,
+        nblock: usize,
+        transpose_block: &Buffer<u32>,
+        step: f32,
+        x: &Buffer<f32>,
+        y: &Buffer<f32>,
+        k_buf: &Buffer<f32>,
+        sk: u32,
+        batch: usize,
+    ) -> Result<()> {
+        let k = &self.k_dmm_update;
+        k.set_arg(0, nblock as u32).map_err(map_ocl_err)?;
+        k.set_arg(1, transpose_block).map_err(map_ocl_err)?;
+        k.set_arg(2, step).map_err(map_ocl_err)?;
+        k.set_arg(3, x).map_err(map_ocl_err)?;
+        k.set_arg(4, y).map_err(map_ocl_err)?;
+        k.set_arg(5, k_buf).map_err(map_ocl_err)?;
+        k.set_arg(6, sk).map_err(map_ocl_err)?;
+        unsafe {
+            k.cmd()
+                .global_work_size(ocl::SpatialDims::Two(nblock, batch))
+                .enq()
+                .map_err(map_ocl_err)?;
+        }
+        Ok(())
+    }
+
+    /// Fused pair-owner Newton–Schulz update: `Z ← sym(2Z − Q)` in-place.
+    pub fn ns_update_batch(
+        &self,
+        nblock: usize,
+        transpose_block: &Buffer<u32>,
+        q: &Buffer<f32>,
+        z: &Buffer<f32>,
+        sz: u32,
+        batch: usize,
+    ) -> Result<()> {
+        let k = &self.k_ns_update;
+        k.set_arg(0, nblock as u32).map_err(map_ocl_err)?;
+        k.set_arg(1, transpose_block).map_err(map_ocl_err)?;
+        k.set_arg(2, q).map_err(map_ocl_err)?;
+        k.set_arg(3, z).map_err(map_ocl_err)?;
+        k.set_arg(4, sz).map_err(map_ocl_err)?;
+        unsafe {
+            k.cmd()
+                .global_work_size(ocl::SpatialDims::Two(nblock, batch))
+                .enq()
+                .map_err(map_ocl_err)?;
+        }
+        Ok(())
+    }
+
+    /// Fused pair-owner McWeeny + symmetrize: `K ← sym(3Q − 2V)` in one pass.
+    pub fn mcweeny_sym_dev(
+        &self,
+        nblock: usize,
+        transpose_block: &Buffer<u32>,
+        q: &Buffer<f32>,
+        v: &Buffer<f32>,
+        k_buf: &Buffer<f32>,
+    ) -> Result<()> {
+        let k = &self.k_mcweeny_sym;
+        k.set_arg(0, nblock as u32).map_err(map_ocl_err)?;
+        k.set_arg(1, transpose_block).map_err(map_ocl_err)?;
+        k.set_arg(2, q).map_err(map_ocl_err)?;
+        k.set_arg(3, v).map_err(map_ocl_err)?;
+        k.set_arg(4, k_buf).map_err(map_ocl_err)?;
+        k.set_arg(5, 0u32).map_err(map_ocl_err)?;
+        unsafe {
+            k.cmd()
+                .global_work_size(ocl::SpatialDims::Two(nblock, 1))
                 .enq()
                 .map_err(map_ocl_err)?;
         }

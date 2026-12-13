@@ -55,8 +55,9 @@ use crate::methods::dftb::hamiltonian::{HamiltonianBuilder, SystemContext};
 use crate::methods::dftb::sk_data::SkData;
 use crate::methods::sparse::bsr4::{build_full_mask, build_geometric_mask, Bsr4Matrix, BS, BS2};
 use crate::methods::sparse::gpu_sparse::{
-    tc2_trace_tol, PurifyStatus, SparseBsr4Config, SparseBsr4Gpu,
+    tc2_trace_tol, GpuBsrMatrix, PurifyStatus, SparseBsr4Config, SparseBsr4Gpu,
 };
+use crate::methods::sparse::response::TangentResponse;
 use crate::methods::sparse::scc::{SparseDftbEnergy, E_DUMMY};
 use crate::methods::sparse::sparse_forces::{
     build_rep_pairs, hs_pairs_from_mask, hs_taper, pack_sk_gpu, pair_gather_adj, sparse_forces_bsr,
@@ -951,6 +952,10 @@ impl SparseDftb {
     pub fn atom_n_orb(&self) -> &[u8] {
         &self.atom_n_orb
     }
+    /// Diagnostic packed center geometry/Hubbard data `(x,y,z,u)` per atom.
+    pub fn response_xyzu(&self) -> &[f32] {
+        &self.xyzu_f32
+    }
     /// Relative TC2 tolerance ‖KSK−K‖/‖K‖. The achieved r_I sets the Mulliken
     /// charge noise floor — SCC rms cannot converge below ~r_I (Si10H16:
     /// tc2_tol=1e-4 gives r_I~2e-5 → SCC floor ~3e-6; a 1e-6 SCC target needs
@@ -1054,6 +1059,273 @@ impl SparseDftb {
     pub fn z_bsr(&self) -> Result<Bsr4Matrix> {
         self.ws.z().to_host(self.ws.gpu())
     }
+
+    /// Host H_scc on M_HS (diagnostic readback).
+    pub fn hscc_bsr(&self) -> Result<Bsr4Matrix> {
+        self.ws.h_scc().to_host(self.ws.gpu())
+    }
+
+    /// Diagnostic readback, not a solver step. Returns forces and their matching W plus populations from the current K (not the input charges).
+    pub fn response_diagnostics(&mut self) -> Result<(Forces, Bsr4Matrix, Vec<f64>)> {
+        let f = self.forces()?;
+        let w = self.dw_ws.w().to_host(self.ws.gpu())?;
+        let q = self.mulliken_checked(self.last.tr_ks as f64, 0)?;
+        Ok((f, w, q))
+    }
+
+    /// Experimental complete-mask tangent-response Hessian columns. This is
+    /// an opt-in research diagnostic, not a production solver path. It uses
+    /// one linear response solve per column and evaluates both force signs at
+    /// the explicitly displaced geometry; `contract_forces` still returns an
+    /// allocated `Forces`, so the path is not allocation-free end-to-end.
+    /// The current accepted center is snapshotted internally before use. The
+    /// engine is deliberately left without a valid accepted state for the
+    /// final displaced geometry; the caller must restore the central state,
+    /// restore the central coordinates, and reconverge the center before
+    /// further ordinary solver use.
+    pub fn response_hessian_into(
+        &mut self,
+        h: f64,
+        ncol: usize,
+        screened: bool,
+        out: &mut [f64],
+    ) -> Result<()> {
+        let n = self.n_atom;
+        let n3 = 3 * n;
+        if self.cpu_pair {
+            return Err(DftbError::InvalidInput(
+                "response_hessian_into: CPU pair path is unsupported".into(),
+            ));
+        }
+        if n == 0 || n > 64 || !self.full_mask {
+            return Err(DftbError::InvalidInput(format!(
+                "response_hessian_into: requires a complete mask with 1..=64 atoms, got n_atom={n} full_mask={}",
+                self.full_mask
+            )));
+        }
+        if !(h.is_finite() && h > 0.0) {
+            return Err(DftbError::InvalidInput(format!(
+                "response_hessian_into: h={h} must be finite and positive"
+            )));
+        }
+        if ncol > n3 || out.len() != n3 * n3 {
+            return Err(DftbError::InvalidInput(format!(
+                "response_hessian_into: ncol={ncol} n3={n3} out len {} != {}",
+                out.len(),
+                n3 * n3
+            )));
+        }
+        if self.last.n_scc == 0 || self.last.v.len() != n {
+            return Err(DftbError::InvalidInput(format!(
+                "response_hessian_into: invalid center n_scc={} v len {} != {n}",
+                self.last.n_scc,
+                self.last.v.len()
+            )));
+        }
+        // Always snapshot the current accepted center here so direct library
+        // callers cannot accidentally use a stale snapshot from earlier work.
+        self.snapshot_electronic_state()?;
+        let (center_q, center_k, center_w) = {
+            let central = self.central.as_ref().ok_or_else(|| {
+                DftbError::InvalidInput(
+                    "response_hessian_into: no central snapshot — call snapshot_electronic_state first".into(),
+                )
+            })?;
+            let central_dev = self.central_dev.as_ref().ok_or_else(|| {
+                DftbError::InvalidInput(
+                    "response_hessian_into: device central snapshot missing".into(),
+                )
+            })?;
+            if central.q.len() != n || central.q.iter().any(|x| !x.is_finite()) {
+                return Err(DftbError::InvalidInput(format!(
+                    "response_hessian_into: invalid central q len {} for n_atom={n}",
+                    central.q.len()
+                )));
+            }
+            (central.q.clone(), central_dev.k.clone(), central_dev.w0.clone())
+        };
+        let nb_k = self.ws.nblock_k() * BS2;
+        let nb_hs = self.ws.nblock_hs() * BS2;
+        if nb_k != n * n * BS2 || nb_hs != nb_k {
+            return Err(DftbError::InvalidInput(format!(
+                "response_hessian_into: non-complete device shapes nblock_k={} nblock_hs={} expected={}",
+                self.ws.nblock_k(),
+                self.ws.nblock_hs(),
+                n * n
+            )));
+        }
+
+        // One diagnostic host upload of each central matrix, before the
+        // column loop. The response iteration itself uses no host matrices.
+        let z0 = self.z_bsr()?;
+        let s0 = self.s_bsr()?.clone();
+        let k0 = self.k_bsr()?;
+        let h0 = self.hscc_bsr()?;
+        let v0: Vec<f32> = self.last.v.iter().map(|x| *x as f32).collect();
+        if v0.iter().any(|x| !x.is_finite()) {
+            return Err(DftbError::InvalidInput(
+                "response_hessian_into: non-finite central potential".into(),
+            ));
+        }
+        let mut tangent = {
+            let gpu = self.ws.gpu();
+            TangentResponse::new(gpu, &z0, &s0, &k0, &h0)?
+        };
+        {
+            let gpu = self.ws.gpu();
+            tangent.bind_center(gpu, &self.xyzu_f32, &self.atom_n_orb, &v0)?;
+        }
+
+        let (plus_h, plus_s, force_k, force_w) = {
+            let gpu = self.ws.gpu();
+            let plus_h = GpuBsrMatrix::zero(gpu, &self.ws.h0().struct_.clone())?;
+            let plus_s = GpuBsrMatrix::zero(gpu, &self.ws.s().struct_.clone())?;
+            let force_k = gpu.zero_f32(nb_k)?;
+            let force_w = gpu.zero_f32(nb_hs)?;
+            (plus_h, plus_s, force_k, force_w)
+        };
+        out.fill(0.0);
+        let x0 = self.coords.clone();
+        let mut work = x0.clone();
+        let mut v_plus = vec![0.0f32; n];
+        let mut dv_exp = vec![0.0f32; n];
+        let mut dq = vec![0.0f32; n];
+        let h32 = h as f32;
+        if !(h32.is_finite() && h32 > 0.0) {
+            return Err(DftbError::InvalidInput(format!(
+                "response_hessian_into: h={h} is not representable as positive finite f32"
+            )));
+        }
+
+        for col in 0..ncol {
+            let moved = col / 3;
+            let axis = col % 3;
+            self.q.copy_from_slice(&center_q);
+            // Geometry/potential input pass. The plus H0/S values are cached
+            // device-to-device; the minus values are used directly from the
+            // live workspace views. q remains the central snapshot throughout.
+            for sign in [1.0f64, -1.0] {
+                work[moved][axis] = x0[moved][axis] + sign * h;
+                self.set_coords(&work)?;
+                self.compute_v()?;
+                if sign > 0.0 {
+                    let gpu = self.ws.gpu();
+                    gpu.copy_f32(&self.ws.h0().values, &plus_h.values, nb_hs)?;
+                    gpu.copy_f32(&self.ws.s().values, &plus_s.values, nb_hs)?;
+                    v_plus.copy_from_slice(&self.v_f32);
+                } else {
+                    for i in 0..n {
+                        dv_exp[i] = (v_plus[i] - self.v_f32[i]) / (2.0 * h32);
+                        if !dv_exp[i].is_finite() {
+                            return Err(DftbError::InvalidInput(format!(
+                                "response_hessian_into col {col}: non-finite explicit dv[{i}]={}",
+                                dv_exp[i]
+                            )));
+                        }
+                    }
+                }
+                work[moved][axis] = x0[moved][axis];
+            }
+            let iters = {
+                let gpu = self.ws.gpu();
+                tangent.solve_displacement(
+                    gpu,
+                    &plus_s,
+                    &plus_h,
+                    self.ws.s(),
+                    self.ws.h0(),
+                    moved,
+                    h32,
+                    &dv_exp,
+                    screened,
+                )?
+            };
+            let sumdq = if screened {
+                {
+                    let gpu = self.ws.gpu();
+                    tangent.read_dq(gpu, &mut dq)?;
+                }
+                if dq.iter().any(|x| !x.is_finite()) {
+                    return Err(DftbError::SccNotConverged(format!(
+                        "response_hessian_into col {col}: non-finite dq {dq:?}"
+                    )));
+                }
+                let s: f64 = dq.iter().map(|x| *x as f64).sum();
+                if s.abs() > 1e-4 {
+                    return Err(DftbError::SccNotConverged(format!(
+                        "response_hessian_into col {col}: charge response sum {s:e} > 1e-4 dq={dq:?}"
+                    )));
+                }
+                s
+            } else {
+                dq.fill(0.0);
+                0.0
+            };
+
+            // Linear-response force pair. K/W variations are sign-symmetric
+            // around the central device snapshot; q and V carry the screened
+            // charge response only when enabled.
+            for sign in [1.0f64, -1.0] {
+                work[moved][axis] = x0[moved][axis] + sign * h;
+                self.set_coords(&work)?;
+                for i in 0..n {
+                    self.q[i] = center_q[i]
+                        + if screened { sign * h * dq[i] as f64 } else { 0.0 };
+                    if !self.q[i].is_finite() {
+                        return Err(DftbError::InvalidInput(format!(
+                            "response_hessian_into col {col} sign {sign:+}: non-finite q[{i}]={}",
+                            self.q[i]
+                        )));
+                    }
+                }
+                self.compute_v()?;
+                {
+                    let gpu = self.ws.gpu();
+                    gpu.axpby_dev(
+                        self.ws.nblock_k(),
+                        1.0,
+                        &center_k,
+                        (sign * h) as f32,
+                        &tangent.dk().values,
+                        &force_k,
+                    )?;
+                    gpu.axpby_dev(
+                        self.ws.nblock_hs(),
+                        1.0,
+                        &center_w,
+                        (sign * h) as f32,
+                        &tangent.dw().values,
+                        &force_w,
+                    )?;
+                }
+                let f = self.contract_forces(Some((force_k.clone(), force_w.clone())))?;
+                for j in 0..n {
+                    for b in 0..3 {
+                        let x = f.forces[j][b];
+                        if !x.is_finite() {
+                            return Err(DftbError::InvalidInput(format!(
+                                "response_hessian_into col {col} sign {sign:+}: non-finite force atom {j} axis {b}"
+                            )));
+                        }
+                        let row = 3 * j + b;
+                        let contrib = -sign * x / (2.0 * h);
+                        if sign > 0.0 {
+                            out[row * n3 + col] = contrib;
+                        } else {
+                            out[row * n3 + col] += contrib;
+                        }
+                    }
+                }
+                self.q.copy_from_slice(&center_q);
+                work[moved][axis] = x0[moved][axis];
+            }
+            eprintln!(
+                "[sparse] response col {col}/{ncol}: moved={moved} axis={axis} iters={iters} sumdq={sumdq:.3e}"
+            );
+        }
+        Ok(())
+    }
+
     /// Stage-profiler report (`RUST_DFTB_PROF` gated — no-op when unset).
     pub fn prof_report(&self, ctx: &str) {
         self.ws
@@ -2955,6 +3227,10 @@ impl SparseDftb {
             .gpu()
             .copy_f32(&cd.z, &self.ws.z().values, s.z.len())?;
         self.ws.invalidate_ks();
+        self.ws.reset_k_history();
+        self.geom_since_rh = 0;
+        self.geom_rh_seen = false;
+        self.geom_force_rh = false;
         self.z_valid = false; // Z was built for the old S — re-NS warm
         self.z_warm = true;
         self.k_warm = true; // device K is a converged projector seed

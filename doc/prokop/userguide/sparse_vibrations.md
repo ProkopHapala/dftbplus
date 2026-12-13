@@ -128,6 +128,29 @@ cargo run --bin dftb_engine -- \
   --sk-dir /path/to/slakos/pbc-0-3
 ```
 
+The opt-in GPU response-Hessian path is enabled with
+`RUST_DFTB_VIB_RESPONSE=1` and the same `scripts/sparse_vib_ref.rhai`
+driver. It is experimental and limited to complete GPU masks on systems
+of at most 64 atoms. Leave `RUST_DFTB_FORCE_GEOM_MASK`,
+`RUST_DFTB_VIB_BATCH`, `RUST_DFTB_VIB_HSONLY`, `RUST_DFTB_VIB_DUMPCOL`,
+`RUST_DFTB_VIB_FROZEN`, and `RUST_DFTB_VIB_LITE` unset. Screened charge
+response is the default; set `RUST_DFTB_VIB_FIXQ=1` only for the
+fixed-charge response. When the response path is enabled, the script
+tightens the center TC2 and Newton–Schulz tolerances to `1e-6`:
+
+```bash
+RUST_DFTB_VIB_RESPONSE=1 \
+RUST_DFTB_XYZ=../debug/vib_ref/si10h16_pbc/opt.xyz \
+RUST_DFTB_OUT=../debug/vib_ref/si10h16_pbc/freq_response.txt \
+RUST_DFTB_VIB_HESSOUT=../debug/vib_ref/si10h16_pbc/hess_response.txt \
+cargo run --bin dftb_engine -- \
+  --script scripts/sparse_vib_ref.rhai \
+  --sk-dir /path/to/slakos/pbc-0-3
+```
+
+For a bounded smoke test add `RUST_DFTB_VIB_MAXCOL=1`; that measures one
+column and skips the final eigensolve.
+
 `sparse_vib_ref.rhai` puts `r_K = r_Z = 40` Å unless you override it, so
 on these cages the kernel is complete and the approximation under test
 is the Hessian column, not a chopped density matrix. Set

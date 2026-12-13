@@ -1590,34 +1590,11 @@ impl SparseSystemWorkspace {
                         nb_z,
                         batch,
                     )?;
-                    self.gpu.axpby_batch(
-                        nb_z as usize,
-                        2.0,
-                        &dm.z,
-                        nb_z * BS2 as u32,
-                        -1.0,
-                        &dm.qz,
-                        nb_z * BS2 as u32,
-                        &dm.znew,
-                        nb_z * BS2 as u32,
-                        batch,
-                    )?;
-                    self.gpu.symmetrize_batch(
+                    // Fused in-place Z ← sym(2Z − Q) (replaces 3 kernels: axpby + sym + copy).
+                    self.gpu.ns_update_batch(
                         nb_z as usize,
                         &self.z_struct.transpose_block(),
-                        &dm.znew,
-                        nb_z * BS2 as u32,
-                        batch,
-                    )?;
-                    // z ← znew (copy via axpby; beta=0 ignores B).
-                    self.gpu.axpby_batch(
-                        nb_z as usize,
-                        1.0,
-                        &dm.znew,
-                        nb_z * BS2 as u32,
-                        0.0,
-                        &dm.znew,
-                        nb_z * BS2 as u32,
+                        &dm.qz,
                         &dm.z,
                         nb_z * BS2 as u32,
                         batch,
@@ -1680,56 +1657,14 @@ impl SparseSystemWorkspace {
                     nb_k,
                     batch,
                 )?;
+                // Fused pair-owner update: K ← sym(K + step·(X + Xᵀ − 2Y)) (replaces 5 kernels).
                 let ek = nb_k * BS2 as u32;
-                // knew = X
-                self.gpu.axpby_batch(
-                    nb_k as usize,
-                    1.0,
-                    &dm.x,
-                    ek,
-                    0.0,
-                    &dm.x,
-                    ek,
-                    &dm.knew,
-                    ek,
-                    batch,
-                )?;
-                self.gpu.symmetrize_batch(
+                self.gpu.dmm_update_batch(
                     nb_k as usize,
                     &self.k_struct.transpose_block(),
-                    &dm.knew,
-                    ek,
-                    batch,
-                )?;
-                // knew = X+Xᵀ−2Y  (knew currently (X+Xᵀ)/2 → ·2 −2Y)
-                self.gpu.axpby_batch(
-                    nb_k as usize,
-                    2.0,
-                    &dm.knew,
-                    ek,
-                    -2.0,
-                    &dm.y,
-                    ek,
-                    &dm.knew,
-                    ek,
-                    batch,
-                )?;
-                // K += step·knew ; sym(K)
-                self.gpu.axpby_batch(
-                    nb_k as usize,
-                    1.0,
-                    &dm.k,
-                    ek,
                     step,
-                    &dm.knew,
-                    ek,
-                    &dm.k,
-                    ek,
-                    batch,
-                )?;
-                self.gpu.symmetrize_batch(
-                    nb_k as usize,
-                    &self.k_struct.transpose_block(),
+                    &dm.x,
+                    &dm.y,
                     &dm.k,
                     ek,
                     batch,
@@ -4027,18 +3962,15 @@ impl SparseSystemWorkspace {
             self.gpu.spgemm_bsym_dev(&self.q, &self.s, &self.z_on_k)?; // u = Q·S
             self.gpu
                 .spgemm_bsym_dev(&self.z_on_k, &self.k, &self.a_zhz)?; // v = U·K = KSKSK
-            self.gpu.mcweeny(
+            // Fused K ← sym(3Q − 2V) in one pass (replaces mcweeny + symmetrize).
+            self.gpu.mcweeny_sym_dev(
                 self.k_struct.nblock,
+                &self.k_struct.transpose_block(),
                 &self.q.values,
                 &self.a_zhz.values,
                 &self.k.values,
             )?;
         }
-        self.gpu.symmetrize_dev(
-            self.k_struct.nblock,
-            &self.k_struct.transpose_block(),
-            &self.k.values,
-        )?;
         self.t_ks_valid = false;
         Ok(())
     }
@@ -4073,18 +4005,15 @@ impl SparseSystemWorkspace {
                 self.plan_tk.as_ref().unwrap(),
                 &self.a_zhz,
             )?; // V = T·Q = KSKSK
-            self.gpu.mcweeny(
+            // Fused K ← sym(3Q − 2V) in one pass (replaces mcweeny + symmetrize).
+            self.gpu.mcweeny_sym_dev(
                 self.k_struct.nblock,
+                &self.k_struct.transpose_block(),
                 &self.q.values,
                 &self.a_zhz.values,
                 &self.k.values,
             )?;
         }
-        self.gpu.symmetrize_dev(
-            self.k_struct.nblock,
-            &self.k_struct.transpose_block(),
-            &self.k.values,
-        )?;
         self.t_ks_valid = false;
         self.gpu.prof_tick("mcw");
         Ok(())
@@ -4146,6 +4075,11 @@ impl SparseSystemWorkspace {
 
     pub fn n_k_hist(&self) -> u8 {
         self.n_k_hist
+    }
+
+    /// A restored central snapshot starts an independent branch, not a trajectory continuation.
+    pub(super) fn reset_k_history(&mut self) {
+        self.n_k_hist = 0;
     }
 
     /// Rotate the accepted kernel into the geometry history. Call only
@@ -4253,9 +4187,30 @@ impl SparseSystemWorkspace {
         }
         let nb = self.k_struct.nblock;
         let delta = (emax - emin).max(1e-6);
-        let step = -eta_scale / delta;
+        let cheb_on = std::env::var("RUST_DFTB_DMM_CHEB")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let cheb_gap: f32 = std::env::var("RUST_DFTB_DMM_GAP")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.15f32)
+            .clamp(1e-3f32, delta * 0.5f32);
+        // Optional Chebyshev polynomial root step schedule (O(sqrt(κ)) vs O(κ)):
+        // s_k = -2 / ((Δ + g) + (Δ - g)·cos((2k+1)π/(2m))), paired high/low to
+        // keep intermediate overshoot inside the idempotency basin.
+        let step_for = |istep: usize| -> f32 {
+            if !cheb_on || n_steps <= 1 {
+                return -eta_scale / delta;
+            }
+            // Interleave largest-λ (small step) and smallest-λ (large step) roots.
+            let k_ord = if istep % 2 == 0 { istep / 2 } else { n_steps - 1 - istep / 2 };
+            let theta = std::f32::consts::PI * (2 * k_ord + 1) as f32 / (2 * n_steps) as f32;
+            let lam = 0.5 * ((delta + cheb_gap) + (delta - cheb_gap) * theta.cos());
+            -1.0 / lam.max(1e-6)
+        };
         let verbose = crate::methods::sparse::gpu_sparse::algebra_verbose();
         for istep in 0..n_steps {
+            let step = step_for(istep);
             // T = K·S on M_TKS
             self.gpu.spgemm_plan_bsym_dev(
                 &self.k,
@@ -4285,48 +4240,18 @@ impl SparseSystemWorkspace {
             {
                 self.dmm_verify_host()?; // one-shot dense f64 cross-check of X/Y
             }
-            // knew = X + Xᵀ − 2Y = [P,[P,F]]·Z
-            self.gpu.axpby_dev(
+            // Fused pair-owner update: K ← sym(K + step·(X + Xᵀ − 2Y)) (replaces 5 kernels).
+            self.gpu.dmm_update_batch(
                 nb,
-                1.0,
-                &self.z_on_k.values,
-                0.0,
-                &self.knew.values,
-                &self.knew.values,
-            )?; // knew = X
-            self.gpu
-                .symmetrize_dev(nb, &self.k_struct.transpose_block(), &self.knew.values)?; // knew = (X+Xᵀ)/2
-            self.gpu.axpby_dev(
-                nb,
-                2.0,
-                &self.knew.values,
-                -2.0,
-                &self.q.values,
-                &self.knew.values,
-            )?; // knew = X+Xᵀ−2Y
-            self.gpu.axpby_dev(
-                nb,
-                1.0,
-                &self.k.values,
+                &self.k_struct.transpose_block(),
                 step,
-                &self.knew.values,
+                &self.z_on_k.values,
+                &self.q.values,
                 &self.k.values,
+                0,
+                1,
             )?;
-            // Y=KHK is symmetric analytically — the asymmetry in Y is
-            // pure truncation noise; without this K drifts asymmetric
-            // and R_H inflates (measured: 1.9e-4→6.4e-4 over 4 steps,
-            // recovered to 2.3e-4 by the final symmetrize).
-            self.gpu
-                .symmetrize_dev(nb, &self.k_struct.transpose_block(), &self.k.values)?;
             if verbose {
-                let g2 = self.gpu.frob_sq_to_f64(
-                    nb * BS2,
-                    &self.knew.values,
-                    &self.reduce_partial,
-                    &self.reduce_a,
-                    &self.reduce_b,
-                    &mut self.reduce_tail_host,
-                )?;
                 let e_band = 2.0
                     * self.gpu.trace_hk_to_f64(
                         self.hs_struct.nblock,
@@ -4339,8 +4264,7 @@ impl SparseSystemWorkspace {
                         &mut self.reduce_tail_host,
                     )?;
                 eprintln!(
-                    "    [dmm] step {istep}: |G|_F={:.3e}  E_band={e_band:.6}",
-                    g2.sqrt()
+                    "    [dmm] step {istep}: step={step:.4e}  E_band={e_band:.6}"
                 );
             }
             // Retract on schedule INCLUDING the last step — post-DMM
