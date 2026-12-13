@@ -16,6 +16,45 @@ The relaxation that uses that solve is
 **§9** (R10, 2026-09-22: energy −311 → −314 Ha, ~180 ms/step, force
 still moving below 10⁻³).
 
+**2026-12-13 — Matrix-free paradigm shift: contour-resolvent Hessians + OMM
+central engine.** Full report with theory, unfiltered benchmarks and a
+skepticism audit:
+[`reports/2026-12-13_matrix_free_resolvent_omm_gpu.md`](../reports/2026-12-13_matrix_free_resolvent_omm_gpu.md).
+New modules `methods/sparse/resolvent.{rs,cl}` and `methods/sparse/omm.{rs,cl}`,
+tests `tests/gpu_resolvent.rs`, CLI demo `scripts/omm_resolvent_demo.rhai`.
+
+The masked-SpGEMM family below (TC2/DMM/`TangentResponse`) forms matrix-matrix
+products (`Z=S⁻¹`, `K`, `KS`) whose sparsity degenerates (`deg_K` 380–900 vs
+`deg_HS` 28–133): DRAM-bound at ~1.8 FLOP/B, mask-truncation noise floor
+(~52 μHa/atom), failure on ill-conditioned `pbc-0-3`. The new family never
+forms any matrix-matrix product: `K, W, δK, δW` are Cauchy-contour quadrature
+sums of `G(z)=(zS−H)⁻¹` applied to tall-skinny vector blocks on the **exact
+physical `M_HS` pattern** (SpMM only). A single-atom displacement is rank ≤ 2m
+(m=1 H, m=4 Si/C) so 3 Cartesian Hessian columns cost only 4m complex vector
+solves per pole (Möbius zero-T contour; `fermi_contour_poles` Matsubara
+keyhole contour for smeared metals/zero-gap). Full-SCC screening is exact via
+the dense `N×N` static charge susceptibility χ — zero displaced SCC loops.
+
+Verified parity (this machine, `--release`, GTX 1650, reproduced
+2026-12-13): full-SCC spectrum vs dense f64 `DftbCpu` FD reference —
+SiH₄ 0.023 cm⁻¹ RMS, Si₁₀H₁₆ 0.009 cm⁻¹ RMS, 71-atom Si₃₅H₃₆ 0.066 cm⁻¹ RMS,
+quasi-metallic 0.030 eV-gap graphene ribbon 0.186 cm⁻¹ RMS with exact
+canonical δμ electron conservation. End-to-end timings: Si₃₅H₃₆ all-in
+0.254 s vs 69.2 s dense CPU (~273×); 279-atom Si-NC 837 columns in ~6.0 s
+(~7.1 ms/col) vs ~82 min dense CPU. OMM central/FIRE/MD matches dense step
+-for-step at 5–15× speedups. **All speedups are vs 1-thread dense CPU
+`dsyevd` — a deliberately conservative but generous baseline; multithreaded
+LAPACK would shrink the ratios.**
+
+**Honest scaling caveats (details in report §5 — read before trusting):**
+"matrix-free" is not O(N): dense orbitals `Norb×Nocc` + `Nocc²` overlaps in
+OMM (dense ceiling ~1,000–1,500 atoms); dense `N×N` χ + f64 Schur solve;
+dense `(3N)²` host Hessian + `O((3N)³)` eigensolve wall; resolvent response
+vectors are not spatially truncated yet (per-column cost ∝ N, so a full
+Hessian is inherently O(N²) without active-row masking). `OmmDftbEngine` is
+a **parallel engine** to `SparseDftb` (duplicates SK/γ/force wiring) —
+consolidation is an open architectural decision.
+
 **2026-09-23 — DFTB+ parity of the two Hessian columns.** User guide:
 [`userguide/sparse_vibrations.md`](../userguide/sparse_vibrations.md) §0.
 Skin in the jobs is 0.2 Å (one FIRE step of 0.1 Å). H/S radius is the
@@ -121,6 +160,9 @@ fixed-M TC2 recipe — same plumbing, more live matrices per replica.
 | GPU pair physics (frozen eval) | `sparse_hs.cl::hs_contract`, `sparse_gamma.cl`, `rep_eval`, `force_gather` | [*] production | all-pairs device path, gather-only; CPU explicit ref; parity 1.2e-6 |
 | Frozen multi-replica batch | `GpuFrozenBatch` + `forces_frozen_batch`, `VIB_BATCH` | [*] measured | gid(1) replica axis; bitwise vs sequential; B=16 → 0.27 ms/eval @R18 |
 | DMM-lite multi-replica batch | `GpuDmmBufs` + `forces_dmm_batch`, `VIB_BATCH`+`VIB_LITE` | [*] measured | replica strides through assemble/HSCC/SpGEMM/W chain; bitwise vs sequential; B=16 → 53 ms/eval @R10, 208 ms/eval @R18 (memory-bound — scattered B-reads ~2 FLOP/B) |
+| Tangent-response Hessian (masked SpGEMM) | `response.rs`/`response.cl` `TangentResponse` | experimental, correctness reference | complete masks ≤64 atoms; SiH₄/Si₁₀H₁₆ DFTB+ parity 0.095/0.350 cm⁻¹ RMS but ~600 SpGEMMs/col — see `tasts/Sparse_Nanocrystal_Vibrations/Hessian_Response.plan.md` |
+| **Contour-resolvent response Hessian** | `resolvent.rs`/`resolvent.cl`, `compute_full_scc_resolvent_hessian` | [*] parity-verified 2026-12-13 | matrix-free SpMM on exact `M_HS`; zero-T Möbius + finite-T Matsubara contours; exact full-SCC Schur screening (dense χ); 0.009–0.19 cm⁻¹ RMS vs dense FD; ~7 ms/col @279 atoms |
+| **OMM central engine (SCC/FIRE/MD)** | `omm.rs`/`omm.cl` `OmmDftbEngine` | [*] parity-verified 2026-12-13 | matrix-free Kim–Mauri–Galli OMM, device-resident zero-alloc loops, f32/df64/f64 reductions; dense orbitals — NOT O(N) beyond ~1,000–1,500 atoms; parallel engine to `SparseDftb` (consolidation open) |
 
 ## Gate Status
 

@@ -461,6 +461,8 @@ Tiled Jacobi (`gpu_tiled_jacobi.cl`) already does f64 inner sweeps, compound 2×
 
 Experimental screened GPU Hessian response (complete masks, <=64 atoms): [plan and parity results](../tasts/Sparse_Nanocrystal_Vibrations/Hessian_Response.plan.md). No large-system speed claim.
 
+**2026-12-13 — matrix-free paradigm shift:** contour-resolvent full-SCC Hessians (`methods/sparse/resolvent.{rs,cl}`) + OMM central/FIRE/MD engine (`methods/sparse/omm.{rs,cl}`) replace masked-SpGEMM purification with SpMM-only algebra on the exact `M_HS` pattern. Parity vs dense f64 FD verified (SiH₄ 0.023 / Si₁₀H₁₆ 0.009 / Si₃₅H₃₆ 0.066 cm⁻¹ RMS spectrum; smeared metals via Matsubara contour). 279-atom Si-NC: all 837 full-SCC columns in ~6 s (~7 ms/col) vs ~82 min 1-thread dense CPU. Report with theory, unfiltered benchmarks and skepticism audit: [`reports/2026-12-13_matrix_free_resolvent_omm_gpu.md`](../reports/2026-12-13_matrix_free_resolvent_omm_gpu.md). Open: dense OMM orbital/overlap ceiling (~1,000–1,500 atoms), dense χ/Hessian storage, host eigensolve wall, no spatial truncation of response vectors yet, `OmmDftbEngine`↔`SparseDftb` consolidation.
+
 Goal: sparse GPU DFTB for vibrational calculations on 300–1000 atom Si/H
 nanocrystals. f32 GPU arithmetic, analytic forces, finite-difference Hessians,
 ~5% frequency accuracy, no pathological imaginary modes. Everything

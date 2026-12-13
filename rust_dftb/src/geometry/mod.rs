@@ -854,6 +854,124 @@ fn trim_dangling(st: &mut NanoStructure, a_cc: f64) {
     }
 }
 
+/// Build a hydrogen-passivated diamond-cubic nanocrystal sphere (Si or C diamond).
+///
+/// Cuts a sphere of radius `radius` (Å) from a diamond-cubic lattice of lattice
+/// constant `a_lat` (Si: 5.431 Å, C diamond: 3.567 Å), prunes isolated/1-bonded
+/// surface tips iteratively so every core atom has 2–4 core bonds, and caps every
+/// missing tetrahedral bond with H at bond length `d_xh` (Si–H: 1.48 Å, C–H: 1.09 Å).
+pub fn build_diamond_sphere(
+    elem: Element,
+    a_lat: f64,
+    radius: f64,
+    passivate: bool,
+    d_xh: f64,
+) -> NanoStructure {
+    const BASIS: [[f64; 3]; 8] = [
+        [0.0, 0.0, 0.0],
+        [0.0, 0.5, 0.5],
+        [0.5, 0.0, 0.5],
+        [0.5, 0.5, 0.0],
+        [0.25, 0.25, 0.25],
+        [0.25, 0.75, 0.75],
+        [0.75, 0.25, 0.75],
+        [0.75, 0.75, 0.25],
+    ];
+    // Tetrahedral neighbor offsets (in units of a_lat) for sublattice A (idx 0..4) and B (4..8).
+    const TET_A: [[f64; 3]; 4] = [
+        [0.25, 0.25, 0.25],
+        [0.25, -0.25, -0.25],
+        [-0.25, 0.25, -0.25],
+        [-0.25, -0.25, 0.25],
+    ];
+    const TET_B: [[f64; 3]; 4] = [
+        [-0.25, -0.25, -0.25],
+        [-0.25, 0.25, 0.25],
+        [0.25, -0.25, 0.25],
+        [0.25, 0.25, -0.25],
+    ];
+    let ncell = (radius / a_lat).ceil() as i32 + 1;
+    let r2_max = radius * radius;
+    let mut raw: Vec<([f64; 3], bool)> = Vec::new(); // (pos, is_sublattice_b)
+    for ix in -ncell..=ncell {
+        for iy in -ncell..=ncell {
+            for iz in -ncell..=ncell {
+                for (bi, b) in BASIS.iter().enumerate() {
+                    let x = (ix as f64 + b[0]) * a_lat;
+                    let y = (iy as f64 + b[1]) * a_lat;
+                    let z = (iz as f64 + b[2]) * a_lat;
+                    if x * x + y * y + z * z <= r2_max {
+                        raw.push(([x, y, z], bi >= 4));
+                    }
+                }
+            }
+        }
+    }
+    let bond_len = a_lat * (3.0_f64).sqrt() * 0.25;
+    let bond_cut2 = (bond_len * 1.15).powi(2);
+    // Iteratively prune under-coordinated (<2 core bonds) surface spikes so no -XH3 tips remain.
+    let mut alive = vec![true; raw.len()];
+    loop {
+        let mut changed = false;
+        for i in 0..raw.len() {
+            if !alive[i] { continue; }
+            let mut deg = 0usize;
+            for j in 0..raw.len() {
+                if i == j || !alive[j] { continue; }
+                let dx = raw[i].0[0] - raw[j].0[0];
+                let dy = raw[i].0[1] - raw[j].0[1];
+                let dz = raw[i].0[2] - raw[j].0[2];
+                if dx * dx + dy * dy + dz * dz < bond_cut2 { deg += 1; }
+            }
+            if deg < 2 { alive[i] = false; changed = true; }
+        }
+        if !changed { break; }
+    }
+    let core: Vec<([f64; 3], bool)> = raw.into_iter().zip(alive).filter(|(_, a)| *a).map(|(p, _)| p).collect();
+    let mut st = NanoStructure::new();
+    for &(pos, _) in &core {
+        st.add_atom(elem, pos);
+    }
+    let n_core = core.len();
+    for i in 0..n_core {
+        for j in (i + 1)..n_core {
+            let dx = core[i].0[0] - core[j].0[0];
+            let dy = core[i].0[1] - core[j].0[1];
+            let dz = core[i].0[2] - core[j].0[2];
+            if dx * dx + dy * dy + dz * dz < bond_cut2 {
+                st.add_bond(i, j);
+            }
+        }
+    }
+    if passivate {
+        let inv_b = 1.0 / bond_len;
+        let tol2 = (bond_len * 0.35).powi(2);
+        for i in 0..n_core {
+            let (p, is_b) = core[i];
+            let dirs = if is_b { &TET_B } else { &TET_A };
+            for d in dirs {
+                let target = [p[0] + d[0] * a_lat, p[1] + d[1] * a_lat, p[2] + d[2] * a_lat];
+                let occupied = core.iter().any(|&(q, _)| {
+                    let dx = q[0] - target[0];
+                    let dy = q[1] - target[1];
+                    let dz = q[2] - target[2];
+                    dx * dx + dy * dy + dz * dz < tol2
+                });
+                if !occupied {
+                    let hpos = [
+                        p[0] + d[0] * a_lat * inv_b * d_xh,
+                        p[1] + d[1] * a_lat * inv_b * d_xh,
+                        p[2] + d[2] * a_lat * inv_b * d_xh,
+                    ];
+                    let hi = st.add_atom(Element::H, hpos);
+                    st.add_bond(i, hi);
+                }
+            }
+        }
+    }
+    st
+}
+
 /// Add H atoms to undercoordinated carbon atoms (edge passivation) using
 /// proper VSEPR sp² geometry (120° angles).
 ///

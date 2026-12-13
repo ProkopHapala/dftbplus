@@ -49,3 +49,16 @@ overcome, and open issues. Chronological order.
   4.01→2.19 ms/iter end-to-end. Auto-dispatched for n≤128 when lA fits
   `local_mem_size` (48 KB device → n≲96). Measured facts:
   `tasts/HBond_Relaxed_Scan_GPU/Measured_Facts_Jacobi_Sweeps.md`.
+- **2026-12-13_matrix_free_resolvent_omm_gpu.md** — **matrix-free ultra-sparse
+  paradigm shift** (`methods/sparse/resolvent.{rs,cl}` + `omm.{rs,cl}`):
+  contour-resolvent `G(z)=(zS−H)⁻¹` linear response and Kim–Mauri–Galli OMM
+  using ONLY SpMM on the exact physical `M_HS` pattern — zero `S⁻¹`, zero
+  `M_K` fill-in, zero purification/mask floor. Exact full-SCC Schur-complement
+  screening (dense `N×N` susceptibility), finite-T Matsubara contour for
+  smeared metals, Dekker-df64 reductions (2.4× faster than native f64 on
+  consumer GPUs). Verified parity: full-SCC spectra 0.009–0.19 cm⁻¹ RMS vs
+  dense f64 FD (incl. quasi-metallic graphene ribbon); 279-atom Si-NC all
+  837 columns in ~6 s (~7 ms/col) vs ~82 min 1-thread dense CPU. Skepticism
+  audit §5: dense OMM orbital ceiling ~1,000–1,500 atoms, dense χ/Hessian
+  storage + host eigensolve wall, no spatial response localization yet,
+  speedups measured vs 1-thread CPU baseline.

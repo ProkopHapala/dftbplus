@@ -117,6 +117,25 @@ fn rhai_build_zigzag(name: &str, width: INT, length: INT, passivate: bool, acc: 
     n
 }
 
+/// Generate a diamond-cubic sphere (Si or C diamond) and store it.
+fn rhai_build_diamond_sphere(
+    name: &str,
+    elem: &str,
+    a_lat: f64,
+    radius: f64,
+    passivate: bool,
+    d_xh: f64,
+) -> INT {
+    let el = geometry::Element::from_symbol(elem)
+        .unwrap_or_else(|| panic!("build_diamond_sphere: unknown element '{elem}'"));
+    let st = geometry::build_diamond_sphere(el, a_lat, radius, passivate, d_xh);
+    let n = st.natom() as INT;
+    with_state(|s| {
+        s.geometries.insert(name.to_string(), st);
+    });
+    n
+}
+
 /// Save a stored geometry to an XYZ file.
 fn rhai_save_xyz(name: &str, path: &str) -> bool {
     with_state(|s| {
@@ -3376,6 +3395,195 @@ fn rhai_gpu_n_orbs(name: &str) -> INT {
     })
 }
 
+// ─── Matrix-Free GPU OMM + Schur-Complement Resolvent Rhai API ──────────────
+
+static OMM_ENGINES: Mutex<Option<HashMap<String, rust_dftb::methods::sparse::omm::OmmDftbEngine>>> =
+    Mutex::new(None);
+
+fn with_omm<F, R>(f: F) -> R
+where
+    F: FnOnce(&mut HashMap<String, rust_dftb::methods::sparse::omm::OmmDftbEngine>) -> R,
+{
+    let mut g = OMM_ENGINES.lock().unwrap();
+    if g.is_none() {
+        *g = Some(HashMap::new());
+    }
+    f(g.as_mut().unwrap())
+}
+
+fn rhai_omm_new(name: &str, geom_name: &str, sk_dir: &str) -> INT {
+    let (sp, crd) = with_state(|s| {
+        let st = s
+            .geometries
+            .get(geom_name)
+            .unwrap_or_else(|| panic!("omm_new '{name}': geometry '{geom_name}' not found"));
+        let sp: Vec<String> = st.elements.iter().map(|e| e.symbol().to_string()).collect();
+        (sp, st.positions.clone())
+    });
+    let n = sp.len() as INT;
+    let sk = load_sk_for_species(sk_dir, &sp)
+        .unwrap_or_else(|e| panic!("omm_new '{name}': load SK from '{sk_dir}': {e}"));
+    let gpu = rust_dftb::methods::sparse::SparseBsr4Gpu::new(
+        rust_dftb::methods::sparse::SparseBsr4Config::default(),
+    )
+    .unwrap_or_else(|e| panic!("omm_new '{name}': GPU init: {e}"));
+    let eng = rust_dftb::methods::sparse::omm::OmmDftbEngine::new(gpu, &sk, sk_dir, sp, crd)
+        .unwrap_or_else(|e| panic!("omm_new '{name}': {e}"));
+    with_omm(|m| {
+        m.insert(name.to_string(), eng);
+    });
+    n
+}
+
+fn rhai_omm_scc(name: &str) -> f64 {
+    with_omm(|m| {
+        let eng = m
+            .get_mut(name)
+            .unwrap_or_else(|| panic!("omm_scc '{name}': no engine"));
+        let t0 = std::time::Instant::now();
+        let (scc_it, omm_it) = eng
+            .solve_scc_and_forces(40, 1e-7, 3e-6, 150)
+            .unwrap_or_else(|e| panic!("omm_scc '{name}': {e}"));
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        let fmax = eng
+            .forces
+            .iter()
+            .map(|f| (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt())
+            .fold(0.0f64, f64::max);
+        eprintln!(
+            "[omm_scc '{name}'] E={:.6} Ha  max|F|={fmax:.2e} Ha/A  scc={scc_it}  omm_it={omm_it}  time={ms:.1} ms",
+            eng.energy
+        );
+        eng.energy
+    })
+}
+
+fn rhai_omm_relax_fire(name: &str, max_steps: INT, f_tol: f64) -> f64 {
+    let (steps, energy, fmax, ms, crd_out) = with_omm(|m| {
+        let eng = m
+            .get_mut(name)
+            .unwrap_or_else(|| panic!("omm_relax_fire '{name}': no engine"));
+        let t0 = std::time::Instant::now();
+        let (steps, e, fmax) = eng
+            .relax_fire(max_steps as usize, f_tol, 0.25, 0.08)
+            .unwrap_or_else(|err| panic!("omm_relax_fire '{name}': {err}"));
+        (steps, e, fmax, t0.elapsed().as_secs_f64() * 1e3, eng.coords.clone())
+    });
+    eprintln!(
+        "[omm_relax_fire '{name}'] steps={steps}  E={energy:.6} Ha  max|F|={fmax:.2e} Ha/A  time={ms:.1} ms ({:.1} ms/step)",
+        ms / steps.max(1) as f64
+    );
+    with_state(|s| {
+        if let Some(st) = s.geometries.get_mut(name) {
+            st.positions = crd_out;
+        }
+    });
+    energy
+}
+
+fn rhai_omm_md_nve(name: &str, n_steps: INT, dt_fs: f64, temp_k: f64) -> f64 {
+    with_omm(|m| {
+        let eng = m
+            .get_mut(name)
+            .unwrap_or_else(|| panic!("omm_md_nve '{name}': no engine"));
+        let n_at = eng.species.len() as f64;
+        let (e_ser, avg_it, ms_step) = eng
+            .run_nve_md(n_steps as usize, dt_fs, temp_k)
+            .unwrap_or_else(|e| panic!("omm_md_nve '{name}': {e}"));
+        let e0 = e_ser[0];
+        let e_end = *e_ser.last().unwrap();
+        let e_min = e_ser.iter().copied().fold(f64::INFINITY, f64::min);
+        let e_max = e_ser.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let drift = (e_end - e0).abs() * 1e6 / n_at;
+        let span = (e_max - e_min) * 1e6 / n_at;
+        eprintln!(
+            "[omm_md_nve '{name}'] steps={n_steps} dt={dt_fs}fs T={temp_k}K | drift={drift:.2} uHa/at  span={span:.2} uHa/at | avg_omm_it={avg_it:.1}/step  wall={ms_step:.1} ms/step"
+        );
+        drift
+    })
+}
+
+fn run_omm_vibrations_impl(name: &str, n_poles: INT, kt: f64, tol: f64, out_freq_path: &str) -> f64 {
+    let (res, species) = with_omm(|m| {
+        let eng = m
+            .get(name)
+            .unwrap_or_else(|| panic!("omm_vibrations '{name}': no engine"));
+        let cfg = rust_dftb::methods::sparse::resolvent::ResolventHessianConfig {
+            n_poles: n_poles as usize,
+            kt,
+            cocg_tol: tol as f32,
+            ..Default::default()
+        };
+        let r = eng
+            .compute_hessian_resolvent(cfg)
+            .unwrap_or_else(|e| panic!("omm_vibrations '{name}': {e}"));
+        (r, eng.species.clone())
+    });
+    let n = species.len();
+    let dim = 3 * n;
+    let inv_sqrt_m: Vec<f64> = species
+        .iter()
+        .flat_map(|s| {
+            let amu: f64 = match s.as_str() {
+                "H" => 1.00794,
+                "C" => 12.0107,
+                "N" => 14.0067,
+                "O" => 15.9994,
+                "Si" => 28.0855,
+                _ => panic!("unknown mass '{s}'"),
+            };
+            let v = 1.0 / amu.sqrt();
+            [v, v, v]
+        })
+        .collect();
+    let t_eig = std::time::Instant::now();
+    let mut mw = nalgebra::DMatrix::zeros(dim, dim);
+    for i in 0..dim {
+        for j in 0..dim {
+            let h_sym = 0.5 * (res.hess_scc[i * dim + j] + res.hess_scc[j * dim + i]);
+            mw[(i, j)] = h_sym * inv_sqrt_m[i] * inv_sqrt_m[j];
+        }
+    }
+    let eig = nalgebra::SymmetricEigen::new(mw);
+    let mut freqs: Vec<f64> = eig
+        .eigenvalues
+        .iter()
+        .map(|&ev| {
+            if ev >= 0.0 {
+                ev.sqrt() * 2720.211
+            } else {
+                -(-ev).sqrt() * 2720.211
+            }
+        })
+        .collect();
+    freqs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let eig_ms = t_eig.elapsed().as_secs_f64() * 1e3;
+    let n_imag = freqs[6..].iter().filter(|&&f| f < 0.0).count();
+    let mode_tag = if kt > 0.0 { format!("kT={kt:.4}Ha") } else { "T=0".to_string() };
+    eprintln!(
+        "[omm_vibrations '{name}' {mode_tag}] N={n} dim={dim} | total={:.1}ms [setup={:.1}, explicit={:.1}, gpu_res={:.1}, schur={:.1}] + eig={eig_ms:.1}ms | chi_asym={:.2e} worst_res={:.2e} | n_imag={n_imag} min_vib={:.1} max_vib={:.1} cm^-1",
+        res.total_ms, res.setup_derivs_ms, res.explicit_hess_ms, res.gpu_resolvent_ms, res.schur_solve_ms,
+        res.chi_asym_rel, res.worst_pole_res, freqs[6], freqs[dim - 1]
+    );
+    if !out_freq_path.is_empty() {
+        let mut s = String::new();
+        for (i, f) in freqs.iter().enumerate() {
+            s.push_str(&format!("{i:4}  {f:12.4}\n"));
+        }
+        std::fs::write(out_freq_path, s)
+            .unwrap_or_else(|e| panic!("omm_vibrations: write '{out_freq_path}': {e}"));
+    }
+    res.total_ms + eig_ms
+}
+
+fn rhai_omm_vibrations(name: &str, n_poles: INT, tol: f64, out_freq_path: &str) -> f64 {
+    run_omm_vibrations_impl(name, n_poles, 0.0, tol, out_freq_path)
+}
+
+fn rhai_omm_vibrations_smeared(name: &str, n_arc: INT, kt: f64, tol: f64, out_freq_path: &str) -> f64 {
+    run_omm_vibrations_impl(name, n_arc, kt, tol, out_freq_path)
+}
+
 fn rhai_gpu_scc_iters(name: &str) -> INT {
     with_gpu(|g| {
         let h = g
@@ -3811,6 +4019,7 @@ fn main() {
     engine.register_fn("build_pah", rhai_build_pah);
     engine.register_fn("build_flake", rhai_build_flake);
     engine.register_fn("build_zigzag", rhai_build_zigzag);
+    engine.register_fn("build_diamond_sphere", rhai_build_diamond_sphere);
     engine.register_fn("save_xyz", rhai_save_xyz);
     engine.register_fn("load_xyz", rhai_load_xyz);
     engine.register_fn("make_geom", rhai_make_geom);
@@ -3892,6 +4101,12 @@ fn main() {
     engine.register_fn("sparse_ns_tol", rhai_sparse_ns_tol);
     engine.register_fn("sparse_purifier", rhai_sparse_purifier);
     engine.register_fn("sparse_eval_p", rhai_sparse_eval_p);
+    engine.register_fn("omm_new", rhai_omm_new);
+    engine.register_fn("omm_scc", rhai_omm_scc);
+    engine.register_fn("omm_relax_fire", rhai_omm_relax_fire);
+    engine.register_fn("omm_md_nve", rhai_omm_md_nve);
+    engine.register_fn("omm_vibrations", rhai_omm_vibrations);
+    engine.register_fn("omm_vibrations_smeared", rhai_omm_vibrations_smeared);
     engine.register_fn("assert_finite", rhai_assert_finite);
     engine.register_fn("assert_close", rhai_assert_close);
     engine.register_fn("die", rhai_die);

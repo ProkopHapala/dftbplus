@@ -44,6 +44,9 @@ implementations of the same concept across Rust, Fortran, Python, and OpenCL.
   misconception vs interpolator fitter vs **missing SparseDftb pipeline** vs
   measured Hessian floor (Gate G \|\|ΔH\|\|_F/\|\|H\|\|_F ≈ 0.11%). Manifest §0.
 - **sparse_nanocrystal_vibrations.md** — sparse GPU DFTB vibrations.
+  2026-12-13: matrix-free contour-resolvent full-SCC Hessians +
+  OMM central/FIRE/MD engine (0.009–0.19 cm⁻¹ RMS vs dense, ~7 ms/col
+  @279 atoms; report `reports/2026-12-13_matrix_free_resolvent_omm_gpu.md`).
   2026-09-23: frozen-density C330 spectrum (no imaginary modes) and
   FIRE-step Hessian vs DFTB+ on adamantane and Si₁₀H₁₆. User guide
   `userguide/sparse_vibrations.md` §0.

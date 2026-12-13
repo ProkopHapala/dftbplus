@@ -58,6 +58,11 @@ QM/QM fragment solver with OpenCL GPU offload. Python utilities (`pyBall/`,
     `debug/formic_dimer_scan/*.tsv`. Produces energy PES, Mulliken
     charge, parity, and 2D contour plots (handles NaN for unconverged points).
   - `geometry_engine.py`, `plot_hbond.py`, `run_formic_dimer_*.sh`.
+  - `omm_resolvent_demo.rhai` — end-to-end matrix-free GPU demo: build Si
+    nanocrystals (71/279 atoms) → OMM SCC → FIRE relaxation → full-SCC
+    resolvent vibrations (zero-T + smeared) → NVE MD. Run with
+    `dftb_engine --script scripts/omm_resolvent_demo.rhai` (report
+    `doc/prokop/reports/2026-12-13_matrix_free_resolvent_omm_gpu.md`).
 - `debug/` — **all debug artifacts** (PNGs, scratch CSVs, SCC dumps, one-off
   plots). Organized as `debug/<topic>/`. **Never commit anything here.**
   Current: `plot_ptscan_conv.py`/`plot_ptscan_pes.py` (GC PT-scan CPU DIIS
@@ -75,7 +80,9 @@ QM/QM fragment solver with OpenCL GPU offload. Python utilities (`pyBall/`,
 - `src/core/` — method-agnostic primitives: `error.rs`, `neighbor.rs`,
   `charges.rs`.
 - `src/geometry/` — nanostructure builder (graphene flakes/sheets/zigzag/armchair,
-  PAHs, edge passivation with VSEPR sp² geometry).
+  PAHs, edge passivation with VSEPR sp² geometry, `build_diamond_sphere` —
+  H-passivated diamond-cubic Si/C nanocrystal spheres with tetrahedral
+  surface pruning; Rhai-exposed for resolvent/OMM benchmarks).
 - `src/methods/` — Hamiltonian methods + `traits.rs` (`H0Builder`, `CoulombModel`).
   - `dftb/` — DFTB SK-tables: `sk_data.rs`, `interpolation.rs`, `rotation.rs`,
     `hamiltonian.rs`, `gamma.rs`, `forces.rs`, `spline_resample.rs`,
@@ -114,6 +121,30 @@ QM/QM fragment solver with OpenCL GPU offload. Python utilities (`pyBall/`,
     **`dftb_engine --script rust_dftb/scripts/test_sparse_dftb_sih4.rhai`**
     (userguide `sparse_dftb.md`). Smoke: `tests/sparse_dftb.rs`. Report:
     `doc/prokop/reports/2026-09-16_sparse_dmm_warm_density_hessian.md`.
+    `response.rs` + `response.cl` (`TangentResponse` — experimental opt-in
+    complete-mask occupied–virtual tangent-response Hessian, ≤64 atoms,
+    projected heavy-ball; small-cage DFTB+ parity 0.095/0.350 cm⁻¹ RMS but
+    ~600 SpGEMMs/column — superseded in practice by the matrix-free
+    resolvent below; plan/status
+    `tasts/Sparse_Nanocrystal_Vibrations/Hessian_Response.plan.md`),
+    **`resolvent.rs` + `resolvent.cl`** (matrix-free contour-resolvent
+    linear response `G(z)=(zS−H)⁻¹` on exact `M_HS` SpMM only — zero `S⁻¹`,
+    zero `M_K` fill-in, zero mask floor; Möbius zero-T + `fermi_contour_poles`
+    Matsubara finite-T quadrature, `P_BATCH=4` multi-pole PCOCG, exact
+    full-SCC Schur-complement screening with dense `N×N` susceptibility χ,
+    `compute_full_scc_resolvent_hessian`),
+    **`omm.rs` + `omm.cl`** (matrix-free Kim–Mauri–Galli OMM central
+    engine `OmmDftbEngine` — device-resident SCC/FIRE/NVE-MD with zero
+    loop allocations, Dekker-df64/f32/f64 selectable reductions, dense
+    `Norb×Nocc` orbitals (NOT O(N) — overlap GEMM ceiling ~1,000–1,500
+    atoms), XL-BOMD charge extrapolation, handoff to resolvent Hessian).
+    **NB: `OmmDftbEngine` is a parallel engine to `SparseDftb` (duplicates
+    SK assembly/γ/forces/repulsive wiring) — consolidation is an open
+    architectural decision.** End-to-end report (theory, unfiltered
+    benchmarks, skepticism audit):
+    `doc/prokop/reports/2026-12-13_matrix_free_resolvent_omm_gpu.md`;
+    tests `tests/gpu_resolvent.rs`; CLI demo `scripts/omm_resolvent_demo.rhai`
+    (`build_diamond_sphere`, `omm_new/scc/relax_fire/md_nve/vibrations{,_smeared}`).
 - `src/qmqm/` — multi-fragment QM/QM solver + GPU runtime: `fragment.rs`,
   `solver.rs`, `mixer.rs`, `shifts.rs`, `gamma.rs`, `charges.rs`,
   `gpu_driver.rs`, `gpu_runtime.rs`, `gpu_matrix.rs`, `gpu_prep.rs`,

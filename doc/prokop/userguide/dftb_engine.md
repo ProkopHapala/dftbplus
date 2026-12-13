@@ -205,7 +205,9 @@ If a pair type appears that was not allocated at `gpu_new`, or the pair buffer o
 
 **Sparse BSR4 DFTB (production for large / nanocrystal work)** — `sparse_new`, `sparse_scc`, `sparse_eval`, `sparse_fire_step`, `sparse_md_step`, `sparse_relax`. One system, not a replica batch. Si/H needs matsci (or another Si–H pack), not mio. User guide: [sparse_dftb.md](sparse_dftb.md). Example: `scripts/test_sparse_dftb_sih4.rhai`.
 
-**Graphene builders** — `build_pah`, `build_flake`, `build_zigzag`.
+**Matrix-free OMM + contour-resolvent engine (2026-12-13, gapped Si/C systems)** — `omm_new`, `omm_scc`, `omm_relax_fire`, `omm_md_nve`, `omm_vibrations`, `omm_vibrations_smeared` (finite-temperature Matsubara contour for smeared/zero-gap systems). End-to-end SCC → FIRE → full-SCC vibrational spectrum → NVE MD without any diagonalization, purification, or `S⁻¹`. Demo: `scripts/omm_resolvent_demo.rhai`; theory/benchmarks/caveats: `doc/prokop/reports/2026-12-13_matrix_free_resolvent_omm_gpu.md`. Parallel engine to `SparseDftb` — not yet consolidated.
+
+**Graphene/crystal builders** — `build_pah`, `build_flake`, `build_zigzag`, `build_diamond_sphere` (H-passivated diamond-cubic Si/C spheres).
 
 **CPU dense DFTB** — `run_dftb_scc`, `run_dftb_nonscc`, then `get_energy`, `get_charges`, `get_eigenvalues`, `save_*`. f64 on the host. Fine for a single-system reference; not the batched GPU path.
 

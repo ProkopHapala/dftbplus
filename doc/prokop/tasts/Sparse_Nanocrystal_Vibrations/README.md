@@ -20,6 +20,11 @@ update costs, why the SpGEMM is bandwidth-bound).
   §15.16–§15.28 are the ones that count.
 - **[Hessian_Response.plan.md](Hessian_Response.plan.md)** — opt-in
   complete-mask GPU tangent-response plan and final parity status.
+- **[../../reports/2026-12-13_matrix_free_resolvent_omm_gpu.md](../../reports/2026-12-13_matrix_free_resolvent_omm_gpu.md)** —
+  the matrix-free paradigm shift (2026-12-13): contour-resolvent full-SCC
+  Hessians + OMM central/FIRE/MD on exact `M_HS` SpMM, replacing the
+  masked-SpGEMM ladder for gapped systems. Theory, unfiltered benchmarks,
+  skepticism audit (dense ceilings, no response localization yet).
 - **Sparse_Nanocrystal_Vibrations.chat.md** — design discussion. The
   Tier-1 rebuttal (~line 11600 through ~13870) overrides the earlier
   review checklists.
