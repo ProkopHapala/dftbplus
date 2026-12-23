@@ -827,7 +827,7 @@ guess is good to second order in dt and ONE pass is enough (~5 products + D and 
 `GpuDftb::{shadow_start, shadow_step}`, f64/f32 reference `tests/md_shadow.rs::refine_once`.
 Rules found by trial: do not rotate orbitals inside the occupied or virtual block during the dynamics (diverges within 5-50 steps);
 use 2 inner corrections; the frame ages, so diagonalize the two blocks every ~25-50 steps and rotate the whole history with
-the same matrix (CPU prototype only, NOT yet on the GPU).
+the same matrix. On the GPU since the same day, without eigensolver: see the report `2026-12-23_shadow_md_carried_orbitals_gpu.md` §6.
 
 CPU f32 prototype, GC 75 fs: drift +0.02 meV/atom/ps (diagonalization +0.10), energy error 0.04 meV. The 1-3 meV scatter of
 the two-pass scheme is gone; its likely cause was the rotation inside blocks.

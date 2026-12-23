@@ -6,42 +6,6 @@
 //   F  = R/2 + K + (R R + K K)/2 - ... (second order), U = G + G F
 //   D  = 2 C Ct,  W = 2 C (Ct H C) Ct,  q = diag(D S) per atom,  e = 2 Tr(Ct H C)
 // Build constants: N, NO (occupied), NINNER, LSZ; tuning: TK (depth of a staged tile, multiple of 4), SHARE_G. Every output element has exactly one writer; no atomics.
-#define NV  (N - NO)
-#define LN  (((N + 7) / 8) * 8)
-#define NB  (LN / 8)
-#define LS  (LN + 4)            // +4 breaks local-memory bank conflicts
-#ifndef TK
-#define TK  16
-#endif
-#define FENCE barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE)
-#define LFENCE barrier(CLK_LOCAL_MEM_FENCE)
-#define UNPACK(v) {v.s0, v.s1, v.s2, v.s3, v.s4, v.s5, v.s6, v.s7}
-
-// Four consecutive elements starting at column j of row i; missing ones (past column WID-1) are zero.
-static inline float4 ld4(__global const float* p, const int left) {
-    return left >= 4 ? vload4(0, p) : (float4)(left > 0 ? p[0] : 0.0f, left > 1 ? p[1] : 0.0f, left > 2 ? p[2] : 0.0f, 0.0f);
-}
-#define E4(X, i, j) ld4((X) + (i) * N + (j), N - (j))
-#define OFFD(i, j) (convert_float4((int4)(j, (j) + 1, (j) + 2, (j) + 3) != (int4)(i)) * -1.0f)   // 0 on the diagonal, 1 elsewhere
-// Stage k-rows [k0,k0+TK) of an operand; EX is a float4 for global row gk and columns m..m+3. Each fetch hides one latency for 4 numbers.
-#define STAGE(L, KN, WID, EX) \
-    for (int t = lid * 4; t < TK * LN; t += LSZ * 4) { const int kk = t / LN, m = t - kk * LN, gk = k0 + kk; \
-        vstore4((gk < (KN) && m < (WID)) ? (EX) : (float4)(0.0f), 0, L + kk * LS + m); }
-// Same, when the operand is stored with k as the fast index: rows m, columns gk..gk+3 of X
-#define STAGE_T(L, KN, WID, X) \
-    for (int t = lid * 4; t < TK * LN; t += LSZ * 4) { const int m = t / TK, kk = t - m * TK, gk = k0 + kk; \
-        const float4 v4 = (gk < (KN) && m < (WID)) ? ld4((X) + m * N + gk, (KN) - gk) : (float4)(0.0f); \
-        L[kk * LS + m] = v4.s0; L[(kk + 1) * LS + m] = v4.s1; L[(kk + 2) * LS + m] = v4.s2; L[(kk + 3) * LS + m] = v4.s3; }
-
-// acc += Pt Q over one staged tile, 8 x 8 registers
-#define ACC88(acc, P, Q) for (int kk = 0; kk < TK; ++kk) { \
-        const float8 pv = vload8(0, P + kk * LS + gi8), qv = vload8(0, Q + kk * LS + gj8); const float pf[8] = UNPACK(pv); \
-        for (int r = 0; r < 8; ++r) acc[r] = fma((float8)pf[r], qv, acc[r]); }
-// 8 x 4 registers of the upper triangle; sgn = +-1
-#define ACC84(acc, P, Q, sgn) for (int kk = 0; kk < TK; ++kk) { \
-        const float8 pv = vload8(0, P + kk * LS + ti) * (sgn); const float4 qv = vload4(0, Q + kk * LS + tj); const float pf[8] = UNPACK(pv); \
-        for (int r = 0; r < 8; ++r) acc[r] = fma((float4)pf[r], qv, acc[r]); }
-#define ZERO(acc, T) for (int r = 0; r < 8; ++r) acc[r] = (T)0.0f
 #define EACH84(BODY) if (intri) for (int r = 0; r < 8; ++r) { const float a4[4] = {acc4[r].s0, acc4[r].s1, acc4[r].s2, acc4[r].s3}; \
         for (int c = 0; c < 4; ++c) { const int i = ti + r, j = tj + c; const float v = a4[c]; if (j >= i && j < N) { BODY } } }
 #define EACH88(BODY) if (insq) for (int r = 0; r < 8; ++r) { const float a8[8] = UNPACK(acc8[r]); \
@@ -56,8 +20,8 @@ __kernel __attribute__((reqd_work_group_size(LSZ, 1, 1))) void shadow_orbital_st
     const int nn = N * N, off = sys * nn;
     __global const float *H = H_ + off, *S = S_ + off;
     __global float *U = U_ + off, *D = D_ + off, *W = W_ + off;
-    __global float *h0 = hist + 4 * off + head * nn, *h1 = hist + 4 * off + ((head + 3) & 3) * nn, *h3 = hist + 4 * off + ((head + 1) & 3) * nn;
-    __global float *G = h3;       // the oldest entry is replaced by the new guess
+    __global float *hs = hist + HK * off, *G = hs + SLOT(HK - 1) * nn;
+#define LDH(k) ld4(hs + SLOT(k) * nn + e, l)
     __global float *T = wrk + 5 * off, *A = T + nn, *R = A + nn, *K = R + nn, *F = K + nn;
     __local float P[TK * LS], Q[TK * LS], eps[LN + 4], red[LSZ];
 #if SHARE_G
@@ -71,10 +35,10 @@ __kernel __attribute__((reqd_work_group_size(LSZ, 1, 1))) void shadow_orbital_st
     const int ti = intri ? bi * 8 : 0, tj = intri ? (bi + rem) * 8 + (lid & 1) * 4 : 0;
     float8 acc8[8]; float4 acc4[8], acc4b[8];
 
-    // --- guess: 2h0 - h1 + kappa(U-h0) + alpha(-2h0+3h1-h3)
+    // --- guess: 2h0 - h1 + kappa(U-h0) + alpha sum c_k h_k
     for (int e = lid * 4; e < nn; e += LSZ * 4) {
         const int l = nn - e;
-        const float4 g = 0.01f * ld4(h0 + e, l) - 0.55f * ld4(h1 + e, l) - 0.15f * ld4(h3 + e, l) + 1.69f * ld4(U + e, l);
+        const float4 g = HISTORY(LDH, ld4(U + e, l));
         if (l >= 4) vstore4(g, 0, G + e); else { G[e] = g.s0; if (l > 1) G[e + 1] = g.s1; if (l > 2) G[e + 2] = g.s2; }
     }
     FENCE;
@@ -205,5 +169,62 @@ __kernel __attribute__((reqd_work_group_size(LSZ, 1, 1))) void shadow_orbital_st
         float e = 0.0f, w = 0.0f; for (int i = 0; i < NO; ++i) e += K[i * N + i];
         for (int i = 0; i < LSZ; ++i) w = fmax(w, red[i]);
         stat[2 * sys] = 2.0f * e; stat[2 * sys + 1] = w;
+    }
+}
+
+// Every ~10 steps: rotate the whole history (and U) by the same Q = 1 + K + K K/2, K = M de/(de^2 + ETA^2) inside the occupied and the
+// virtual block, so that these blocks of A stay nearly diagonal. Products only. Uses A and R left by the last step.
+#define ETA 0.1f
+__kernel __attribute__((reqd_work_group_size(LSZ, 1, 1))) void shadow_refresh(__global float* hist, __global float* U_, __global float* wrk)
+{
+    const int sys = get_group_id(0), lid = get_local_id(0);
+    const int nn = N * N, off = sys * nn;
+    __global float *T = wrk + 5 * off, *A = T + nn, *R = A + nn, *K = R + nn, *F = K + nn;
+    __local float P[TK * LS], Q[TK * LS], eps[LN + 4];
+    const int gi8 = (lid / NB) * 8, gj8 = (lid % NB) * 8, insq = lid < NB * NB;
+    float8 acc8[8];
+    for (int i = lid; i < N; i += LSZ) eps[i] = A[i * N + i] / (1.0f - R[i * N + i]);
+    LFENCE;
+    for (int e = lid; e < nn; e += LSZ) { const int i = e / N, j = e - i * N; const float de = eps[j] - eps[i];
+        T[e] = (i == j || (i < NO) != (j < NO)) ? 0.0f : (A[e] + 0.5f * (eps[i] + eps[j]) * R[e]) * de / (de * de + ETA * ETA); }
+    FENCE;
+    ZERO(acc8, float8);
+    for (int k0 = 0; k0 < N; k0 += TK) {
+        STAGE(P, N, N, E4(T, gk, m)) LFENCE;
+        if (insq) ACC88(acc8, P, P)
+        LFENCE;
+    }
+    EACH88(K[i * N + j] = (i == j ? 1.0f : 0.0f) + T[i * N + j] - 0.5f * v;)
+    FENCE;
+    // two Newton-Schulz passes Q <- Q (3 - Qt Q)/2: a non-orthogonal Q destroys the orbitals after ~600 fs
+    for (int it = 0; it < 2; ++it) {
+        __global float *X = it ? F : K, *Y = it ? K : F;
+        ZERO(acc8, float8);
+        for (int k0 = 0; k0 < N; k0 += TK) {
+            STAGE(P, N, N, E4(X, gk, m)) LFENCE;
+            if (insq) ACC88(acc8, P, P)
+            LFENCE;
+        }
+        EACH88(T[i * N + j] = (i == j ? 1.5f : 0.0f) - 0.5f * v;)
+        FENCE;
+        ZERO(acc8, float8);
+        for (int k0 = 0; k0 < N; k0 += TK) {
+            STAGE_T(P, N, N, X) STAGE(Q, N, N, E4(T, gk, m)) LFENCE;
+            if (insq) ACC88(acc8, P, Q)
+            LFENCE;
+        }
+        EACH88(Y[i * N + j] = v;)
+        FENCE;
+    }
+    for (int s = 0; s < HK + 1; ++s) {
+        __global float* X = s < HK ? hist + HK * off + s * nn : U_ + off;
+        ZERO(acc8, float8);
+        for (int k0 = 0; k0 < N; k0 += TK) {
+            STAGE_T(P, N, N, X) STAGE(Q, N, N, E4(K, gk, m)) LFENCE;
+            if (insq) ACC88(acc8, P, Q)
+            LFENCE;
+        }
+        EACH88(X[i * N + j] = v;)
+        FENCE;
     }
 }

@@ -387,7 +387,7 @@ Tiled Jacobi (`gpu_tiled_jacobi.cl`) already does f64 inner sweeps, compound 2×
 - [ ] Measure GPU event time, host wall time, systems/second — target: `tests/gpu_sched.rs`
 
 ### 7.4 QM/QM electrostatic coupling — inter-fragment polarization (Stage 8)
-- 2026-12-23 (awaiting user confirmation): CPU prototype with propagated charges, no coupled SCC loop — `methods/dftb/dftb_cpu.rs::eval_carried_charges`, `v_ext`, `qmqm/xl_charges.rs`, `tests/md_shadow.rs::coupled_waters_shadow_md`. GPU: single-fragment shadow MD only; step without eigensolver in `qmqm/gpu_shadow.{cl,rs}` (carried orbitals; periodic frame refresh and coupling still missing on the GPU).
+- 2026-12-23 (awaiting user confirmation): CPU prototype with propagated charges, no coupled SCC loop — `methods/dftb/dftb_cpu.rs::eval_carried_charges`, `v_ext`, `qmqm/xl_charges.rs`, `tests/md_shadow.rs::coupled_waters_shadow_md`. GPU: single-fragment shadow MD only; step without eigensolver in `qmqm/gpu_shadow.{cl,rs}` (carried orbitals, periodic frame refresh; coupling still missing on the GPU). Large single system: orbital step only, `gpu_shadow_large.cl`.
 - [ ] `inter_fragment_vext` OpenCL kernel (D6) — target: `qmqm/gpu_matrix_ops.cl::inter_fragment_vext` (new)
 - [ ] System/Fragment architecture (D12) — target: `qmqm/gpu_driver.rs` (System = convergence unit, Fragment = diagonalized block)
 - [ ] GPU SCC with inter-fragment coupling — target: `qmqm/gpu_driver.rs::gpu_solve_scc_qmqm`

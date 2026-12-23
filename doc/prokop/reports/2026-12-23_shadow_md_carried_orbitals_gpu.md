@@ -22,14 +22,14 @@ on how well the previous solve converged.
 1. Host: velocity Verlet, propagate `n` (`qmqm/xl_charges.rs`), upload positions and `n`.
 2. `assemble` (H0, S, gamma), then `H = H0 + S(V_i+V_j)/2` at `n`.
 3. `shadow_orbital_step` (`qmqm/gpu_shadow.cl`), one launch, one work-group per molecule:
-   - `G = 2h0 - h1 + 1.69 (U - h0) + 0.15 (-2h0 + 3h1 - h3)`
+   - `G = 2h0 - h1 + 1.82 (U - h0) + 0.018 (-6h0 + 14h1 - 8h2 - 3h3 + 4h4 - h5)`
    - `A = Gt H G`, `R = 1 - Gt S G`; occupied-virtual rotation `X` with 2 inner corrections
    - `U = G (1 + R/2 + K + second order)`; then D, W, charges, `2 Tr(Ct H C)`
 4. Forces; every kernel is queued before the first read.
 
 Rules found by trial:
 - **No rotation inside the occupied or the virtual block.** It has no physical effect but couples to the carried dynamics and diverges in 5-50 steps.
-- The frame then ages (A is no longer nearly diagonal inside the blocks). Every ~25-50 steps diagonalize the two blocks and rotate the WHOLE history by the same matrix.
+- The frame then ages (A is no longer nearly diagonal inside the blocks). Every 20 steps rotate the WHOLE history by one block-diagonal matrix that reduces the off-diagonal elements of A (§6).
 - Bold (two commutator steps) is not usable for MD: +24 to +54 meV/atom/ps.
 
 ## 3. Results (GTX 1650, f32, whole step with forces and host transfer; 300 K, 0.5 fs)
@@ -52,14 +52,14 @@ Reproduce: `cargo test --release --test md_shadow gpu_md_gc_products -- --ignore
 
 | # | idea | expected | state |
 |---|---|---|---|
-| 1 | Frame refresh on the GPU | needed for long runs | see §6 |
-| 2 | Heavier hydrogens and a 1 fs step | 2x simulated time | see §6 |
-| 3 | Kernel at ~10 % of peak: fewer global fetches, more work-groups per compute unit | ~2x on 57 % of the step | see §6 |
+| 1 | Frame refresh on the GPU | needed for long runs | **done**, §6 |
+| 2 | Heavier hydrogens and a 1 fs step | 2x simulated time | CPU test: good for Si, not yet for formic, §6 |
+| 3 | Kernel at ~10 % of peak: fewer global fetches, more work-groups per compute unit | ~2x on 57 % of the step | open |
 | 4 | Assembly + H (26 %) and forces (16 %): coordinates and charges propagated on the device, no uploads or reads per step | up to 1.5x, more on fast GPUs where transfers dominate | open |
 | 5 | Coupled molecules: potential of the carried charges of the others; one extra all-pairs kernel, no loop | new capability | CPU prototype for two waters (`coupled_waters_shadow_md`) |
 | 6 | History of orbitals as f16 differences | less traffic (4 of ~40 matrix transfers) | open, small |
 | 7 | Small gaps: fractional occupations in the same frame, or a flagged eigensolver step | robustness | open |
-| 8 | Large systems, §5 | largest potential | see §6 |
+| 8 | Large systems, §5 | largest potential | orbital step **done** for route A, §6; assembly, forces and refresh not connected |
 
 ## 5. Large nanocrystals (Si, diamond, ~1000 atoms)
 
@@ -76,3 +76,35 @@ Two routes:
   ~3000 orbitals: about 4.5 products of 2n^3 = 2.4e11 flop. Memory ~0.5 GB.
 - **B. Localized occupied orbitals, no virtual ones** (existing `methods/sparse/omm.rs` data structures): linear scaling, but it needs a
   preconditioner instead of orbital energies, and truncation adds an error. Pays off only beyond the size where A stops fitting.
+
+## 6. Improvements tried after the first commit
+
+**Frame refresh without eigensolver** (`shadow_refresh`). Q = 1 + K + K K/2 with K = m de/(de^2 + eta^2), eta = 0.1 Ha, inside the two blocks,
+then two Newton-Schulz passes; ~12 products every 20 steps.
+- Without refresh: formic 512 x 100 fs drifts 12.5 meV/atom/ps, single trajectories fail after ~220 fs.
+- Without the Newton-Schulz passes one of 64 trajectories failed after ~630 fs. Smaller eta (50 mHa and below) fails.
+- History of 6 matrices instead of 4: worst drift of 512 molecules 1.5 instead of 2-3 (Jacobi: 1.1). No measurable extra time.
+- **64 formic dimers x 750 fs on the GPU: all stable, worst drift 1.0 meV/atom/ps, force error 0.29 %.**
+
+**Time step 1 fs, hydrogen mass 4** (CPU). Si71: drift 0.06 meV/atom/ps, as good as 0.5 fs. Formic: force error 1.6 % and drift
+-0.5 to -2 with carried orbitals (0.0 with the eigensolver): not good enough yet.
+
+**Nanocrystals, CPU f32, 30 fs, 0.5 fs step** (drift meV/atom/ps, force error):
+
+| | eigensolver | carried orbitals |
+|---|---|---|
+| Si71 (gap 4.4 eV) | +0.28, 0.70 % | +0.23, 0.69 % |
+| C71 (gap 11 eV) | +0.30, 0.84 % | +0.10, 0.87 % |
+
+**One large matrix on the GPU** (`gpu_shadow_large.cl`, `ShadowOrbitalsLarge`): one work-group per 88x88 tile, dense H and S, GTX 1650, f32.
+Orbital step only (D, W, populations, band energy); one step checked against f64:
+
+| | orbitals | GPU | one core, f64 dsyevd | error of D |
+|---|---:|---:|---:|---:|
+| Si279 | 768 | 10-16 ms | 200-240 ms | 1.5e-6 |
+| Si849 | 2568 | 300 ms | 12-13 s | 4e-6 |
+
+For comparison, the sparse OMM needed 130-190 ms for a whole Si279 step (SCC, orbitals, forces).
+Next for large systems: (a) connect assembly and forces of `methods/sparse`, (b) the refresh in tiled form, (c) sparse H and S in
+`HG` and `SG`: 4 % nonzero at 849 atoms, two of ~7 products become almost free, (d) D and W only on the sparsity pattern of H.
+Reproduce: `cargo test --release --test md_shadow gpu_large -- --ignored --nocapture --test-threads 1`.

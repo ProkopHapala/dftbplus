@@ -19,18 +19,28 @@ const MEV: f64 = 27211.386;
 
 struct Sys { dir: String, sp: Vec<String>, crd: Vec<[f64; 3]>, mass: Vec<f64>, rep: Vec<Option<RepulsiveSpline>>, cpu: DftbCpu }
 
+/// `name.xyz` from data/xyz with mio, or "Si:R" / "C:R": H-terminated nanocrystal of radius R Å. Suffix "@m": hydrogen mass m amu; "#k": velocity seed (used by `run`).
 fn load(file: &str) -> Sys {
+    let file = file.split('#').next().unwrap();
+    let (file, mh) = file.split_once('@').map_or((file, None), |(f, m)| (f, Some(m.parse::<f64>().unwrap())));
     let base = std::env::var("RUST_DFTB_SLAKOS_ROOT").unwrap_or_else(|_| "/home/prokophapala/SIMULATIONS/dftbplus/slakos".into());
-    let dir = format!("{base}/mio/mio-1-1");
-    let x = parse_xyz(&format!("{}/../data/xyz/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
-    let sp = x.species.clone();
+    let dir = format!("{base}/{}", if file.starts_with("Si:") { "pbc/pbc-0-3" } else { "mio/mio-1-1" });
+    let (sp, crd) = match file.split_once(':') {
+        Some((e, rad)) => { // an empty crystal (radius too small, all atoms pruned) must not pass as a system
+            let (el, a, d) = if e == "Si" { (Element::Si, 5.431, 1.48) } else { (Element::C, 3.567, 1.09) };
+            let n = rust_dftb::geometry::build_diamond_sphere(el, a, rad.parse().unwrap(), true, d);
+            assert!(!n.positions.is_empty(), "{file}: no atoms left");
+            (n.elements.iter().map(|e| e.symbol().to_string()).collect::<Vec<_>>(), n.positions.clone())
+        }
+        None => { let x = parse_xyz(&format!("{}/../data/xyz/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap(); (x.species.clone(), x.coords.clone()) }
+    };
     let mut u: Vec<String> = Vec::new();
     for s in &sp { if !u.contains(s) { u.push(s.clone()); } }
     let rep = parse_all_repulsive(&dir, &u, u.len()).unwrap();
     let cpu = DftbCpu::new(load_sk_for_species(&dir, &sp).unwrap(), sp.clone()).unwrap();
-    let all = [Element::H, Element::C, Element::N, Element::O];
-    let mass = sp.iter().map(|s| all.iter().find(|e| e.symbol() == s).unwrap_or_else(|| panic!("no mass for {s}")).mass()).collect();
-    Sys { dir, sp, crd: x.coords.clone(), mass, rep, cpu }
+    let all = [Element::H, Element::C, Element::N, Element::O, Element::Si];
+    let mass = sp.iter().map(|s| all.iter().find(|e| e.symbol() == s).unwrap_or_else(|| panic!("no mass for {s}")).mass()).zip(&sp).map(|(m, s)| if s == "H" { mh.unwrap_or(m) } else { m }).collect();
+    Sys { dir, sp, crd, mass, rep, cpu }
 }
 
 /// Reproducible Maxwell-like velocities (Å/fs) at `t` K without net momentum.
@@ -169,6 +179,16 @@ impl XlOrbitals {
         for (k, c) in c.iter().enumerate() { g += &self.h[k] * (alpha * c); }
         self.h.rotate_right(1); self.h[0] = g.clone(); g
     }
+    /// The same purpose as `refresh` with matrix products only: Q = 1 + K + K²/2, K = m Δε/(Δε² + η²) inside the blocks. Q need not
+    /// be exactly orthogonal, because the whole history gets it and the next step's R removes the rest.
+    fn refresh_products(&mut self, h: &DMatrix<f64>, nocc: usize, eta: f64, north: usize) {
+        let a = self.last.transpose() * h * &self.last;
+        let n = a.nrows();
+        let k = DMatrix::from_fn(n, n, |i, j| if i == j || (i < nocc) != (j < nocc) { 0.0 } else { let de = a[(j, j)] - a[(i, i)]; a[(i, j)] * de / (de * de + eta * eta) });
+        let mut q = DMatrix::identity(n, n) + &k + &k * &k * 0.5;
+        for _ in 0..north { let o = q.transpose() * &q; q = &q * (DMatrix::identity(n, n) * 1.5 - o * 0.5); } // Newton-Schulz: QᵀQ -> 1
+        for m in self.h.iter_mut().chain([&mut self.last]) { *m = &*m * &q; }
+    }
     /// Occupied and virtual blocks of UᵀHU made diagonal again; the SAME rotation for the whole history, so the dynamics
     /// does not notice. Rare (every ~25 steps), so its cost does not matter.
     fn refresh(&mut self, h: &DMatrix<f64>, nocc: usize) {
@@ -188,7 +208,7 @@ struct Traj { e: Vec<f64>, res: f64, df: f64, de: f64, crd: Vec<[f64; 3]>, diag:
 fn run(file: &str, mode: &str, steps: usize, dt: f64, k0: Option<&DMatrix<f64>>) -> Traj {
     let mut s = load(file);
     let na = s.crd.len();
-    let mut v = velocities(&s.mass, 300.0, 0);
+    let mut v = velocities(&s.mass, 300.0, file.split_once('#').map_or(0, |(_, k)| k.parse().unwrap()));
     s.cpu.use_broyden(0.2);
     s.cpu.update_geometry(&s.crd).unwrap();
     let q0 = s.cpu.q0.clone();
@@ -213,7 +233,8 @@ fn run(file: &str, mode: &str, steps: usize, dt: f64, k0: Option<&DMatrix<f64>>)
             }
             "shadow" => {
                 let r = s.cpu.eval_carried_charges(xl.advance(), &s.rep).unwrap();
-                out.res = out.res.max(xl.feed(|i| r.2[i]).unwrap()); e = r.0; f = r.1.forces.clone(); q = r.2; out.diag += 1;
+                match xl.feed(|i| r.2[i]) { Ok(x) => out.res = out.res.max(x), Err(_) => { out.dead = step; break; } }
+                e = r.0; f = r.1.forces.clone(); q = r.2; out.diag += 1;
             }
             m if m.starts_with("refine") => { // "refine <passes> <inner> <extrapolate 0|1>"
                 let p: Vec<usize> = m.split(' ').skip(1).map(|x| x.parse().unwrap()).collect();
@@ -229,12 +250,12 @@ fn run(file: &str, mode: &str, steps: usize, dt: f64, k0: Option<&DMatrix<f64>>)
                 match xl.feed(|i| r.2[i]) { Ok(x) => out.res = out.res.max(x), Err(_) => { out.dead = step; break; } }
                 e = r.0; f = r.1.forces.clone(); q = r.2;
             }
-            m if m.starts_with("xl64") || m.starts_with("xl32") => { // "xl32 <inner> <eta mHa> <refresh period> <short 0|1>"
+            m if m.starts_with("xl64") || m.starts_with("xl32") => { // "xl32 <inner> <eta mHa> <refresh period> <short 0|1> [<products-only refresh, eta mHa> [<orthogonalization passes>]]"
                 let p: Vec<f64> = m.split(' ').skip(1).map(|x| x.parse().unwrap()).collect();
                 let n = xl.advance().to_vec();
                 let h = s.cpu.hamiltonian_at(&n);
                 xo.short = p[3] == 1.0;
-                if step > 0 && step % p[2] as usize == 0 { xo.refresh(&h, s.cpu.n_occ); }
+                if step > 0 && step % p[2] as usize == 0 { if p.len() > 4 { xo.refresh_products(&h, s.cpu.n_occ, p[4] * 1e-3, p.get(5).map_or(0, |&x| x as usize)); } else { xo.refresh(&h, s.cpu.n_occ); } }
                 let (sm, g) = (s.cpu.s.clone(), xo.advance());
                 let (nu, r) = if m.starts_with("xl32") {
                     let (nu, r) = refine_once::<f32>(&h.map(|x| x as f32), &sm.map(|x| x as f32), &g.map(|x| x as f32), s.cpu.n_occ, p[0] as usize, p[1] * 1e-3);
@@ -249,6 +270,10 @@ fn run(file: &str, mode: &str, steps: usize, dt: f64, k0: Option<&DMatrix<f64>>)
             _ => unreachable!(),
         }
         out.ms += t.elapsed().as_secs_f64() * 1e3;
+        if std::env::var("MD_TRACE").is_ok() && step % 50 == 0 {
+            let g = if mode == "scc" { (s.cpu.eigenvalues[s.cpu.n_occ] - s.cpu.eigenvalues[s.cpu.n_occ - 1]) * 27.2114 } else { f64::NAN };
+            eprintln!("  trace {mode} step {step} gap {g:.2} eV, rotation so far {:.1e}, rms(q-n) so far {:.1e}, T {:.0} K", out.rot, out.res, kinetic(&v, &s.mass) / (1.5 * na as f64 * 3.166_811_563e-6));
+        }
         for i in 0..na { for c in 0..3 { v[i][c] += 0.5 * dt * ACC * f[i][c] / s.mass[i]; } }
         out.e.push(e + repulsive_energy(&s.dir, &s.sp, &s.crd).unwrap() + kinetic(&v, &s.mass));
         if mode != "scc" && step % (steps / 10) == steps / 10 - 1 { // same geometry, converged SCC: error of energy and force
@@ -404,6 +429,11 @@ fn gpu_md_gc_products() { gpu_md("GC", "guanine-cytosine.xyz", 128, 60, 0.5, tru
 #[test]
 #[ignore = "uses the GPU for a few seconds"]
 fn gpu_md_formic_products() { gpu_md("formic", "formic_dimer.xyz", 512, 200, 0.5, true); }
+
+/// Longer than the orbital frame survives without refresh (~220 fs).
+#[test]
+#[ignore = "uses the GPU for a few seconds"]
+fn gpu_md_formic_long() { gpu_md("formic", "formic_dimer.xyz", 64, 1500, 0.5, true); }
 
 // ─── Coupled fragments: each water is its own quantum system and feels the carried charges of the other ───
 
@@ -574,3 +604,114 @@ fn gpu_orbitals(file: &str, batch: usize) {
 #[test]
 #[ignore = "uses the GPU for about a second"]
 fn gpu_orbital_kernel() { for b in [32, 128, 256] { gpu_orbitals("guanine-cytosine.xyz", b); } gpu_orbitals("formic_dimer.xyz", 1024); }
+
+/// Variants given as (system, mode, steps, dt), at most 5 threads at a time.
+fn table(jobs: &[(&str, &str, usize, f64)]) {
+    for c in jobs.chunks(5) {
+        std::thread::scope(|sc| {
+            let h: Vec<_> = c.iter().map(|&(f, m, n, dt)| sc.spawn(move || {
+                let k = if f.contains(':') { None } else { let mut s = load(f); s.cpu.use_broyden(0.2); s.cpu.update_geometry(&s.crd).unwrap(); let q0 = s.cpu.q0.clone(); let q = full_scc(&mut s, &q0).2; Some(kernel(&mut s, &q)) };
+                run(f, m, n, dt, k.as_ref())
+            })).collect();
+            for (h, &(f, m, _, dt)) in h.into_iter().zip(c) { report(f, &format!("{m}, {dt} fs"), &h.join().unwrap(), dt, None); }
+        });
+    }
+}
+
+#[test]
+#[ignore = "exploration, CPU, below a minute"]
+fn md_refresh_without_eigensolver() {
+    let f = "formic_dimer.xyz";
+    table(&[(f, "xl32 2 1e9 5 1 30", 600, 0.5), (f, "xl32 2 1e9 5 1 100", 600, 0.5), (f, "xl32 2 1e9 10 1 50", 600, 0.5), (f, "xl32 2 1e9 10 1 100", 600, 0.5), (f, "xl32 2 1e9 20 1 100", 600, 0.5),
+            (f, "xl32 2 1e9 20 1 200", 600, 0.5), (f, "xl32 3 1e9 10 1 100", 600, 0.5), ("guanine-cytosine.xyz", "xl32 2 1e9 10 1 100", 100, 0.5)]);
+}
+
+#[test]
+#[ignore = "exploration, CPU, below a minute"]
+fn md_larger_time_step() {
+    let h = "formic_dimer.xyz@4";
+    table(&[(h, "shadow", 600, 1.0), (h, "xl32 2 1e9 20 1 200", 600, 1.0), (h, "xl32 4 1e9 10 1 200", 600, 1.0), (h, "xl32 4 1e9 10 1", 600, 1.0), (h, "xl32 2 1e9 20 1 200", 800, 0.75)]);
+}
+
+#[test]
+#[ignore = "exploration, CPU, below a minute"]
+fn md_nanocrystals() {
+    let m = "xl32 2 1e9 20 1 100";
+    table(&[("Si:6.2", "shadow", 60, 0.5), ("Si:6.2", m, 60, 0.5), ("C:4.1", "shadow", 60, 0.5), ("C:4.1", m, 60, 0.5), ("Si:6.2@4", m, 60, 1.0)]);
+}
+
+#[test]
+#[ignore = "diagnostic"]
+fn nanocrystal_start() {
+    for f in ["Si:6.2", "C:4.1"] {
+        let mut s = load(f);
+        let n = s.crd.len();
+        let dmin = (0..n).flat_map(|i| (0..i).map(move |j| (i, j))).map(|(i, j)| (0..3).map(|c| (s.crd[i][c] - s.crd[j][c]).powi(2)).sum::<f64>().sqrt()).fold(f64::MAX, f64::min);
+        s.cpu.use_broyden(0.2);
+        s.cpu.update_geometry(&s.crd).unwrap();
+        let q0 = s.cpu.q0.clone();
+        s.cpu.set_charges(&q0);
+        let r = s.cpu.solve_scc(200, 1e-10);
+        let g = s.cpu.eigenvalues[s.cpu.n_occ] - s.cpu.eigenvalues[s.cpu.n_occ - 1];
+        eprintln!("[{f}] {n} atoms, {} orbitals, {} occupied, shortest distance {dmin:.2} A, gap {:.2} eV, SCC iterations {}, ok={:?}", s.cpu.n_orbs, s.cpu.n_occ, g * 27.2114, s.cpu.n_scc_iter, r.err());
+        s.cpu.set_charges(&q0);
+        eprintln!("   tolerance 1e-8: iterations ok={:?} {}", s.cpu.solve_scc(200, 1e-8).err(), s.cpu.n_scc_iter);
+    }
+}
+
+/// One orbital step of a whole nanocrystal on the GPU: error against f64 products, and time.
+fn gpu_large(file: &str, reps: usize) {
+    use rust_dftb::qmqm::{gpu_runtime::GpuRuntime, gpu_shadow::ShadowOrbitalsLarge};
+    let mut s = load(file);
+    let q = s.cpu.q0.clone();
+    s.cpu.update_geometry(&s.crd).unwrap();
+    s.cpu.set_charges(&q);
+    let t = std::time::Instant::now();
+    s.cpu.solve_scc(1, f64::INFINITY).unwrap();
+    let ms_diag = t.elapsed().as_secs_f64() * 1e3;
+    let (n, no, u) = (s.cpu.n_orbs, s.cpu.n_occ, s.cpu.eigenvectors.clone());
+    let v = velocities(&s.mass, 300.0, 1);
+    let x: Vec<[f64; 3]> = s.crd.iter().zip(&v).map(|(x, v)| [x[0] + 0.5 * v[0], x[1] + 0.5 * v[1], x[2] + 0.5 * v[2]]).collect();
+    s.cpu.update_geometry(&x).unwrap();
+    let (h, sm) = (s.cpu.hamiltonian_at(&q), s.cpu.s.clone());
+    let nz = h.iter().zip(sm.iter()).filter(|(a, b)| a.abs() + b.abs() > 1e-10).count() as f64 / (n * n) as f64;
+    let t = std::time::Instant::now();
+    let nu = refine_once::<f64>(&h, &sm, &u, no, 2, 1e6).0;
+    let c = nu.columns(0, no).into_owned();
+    let d = &c * c.transpose() * 2.0;
+    let ms_prod = t.elapsed().as_secs_f64() * 1e3;
+    let hc = &c.transpose() * (&h * &c);
+    let w = &c * &hc * c.transpose() * 2.0;
+    let f32s = |m: &DMatrix<f64>| m.transpose().as_slice().iter().map(|&x| x as f32).collect::<Vec<_>>();
+    let mut rt = GpuRuntime::new().unwrap();
+    let (hb, sb) = (rt.buffer_from_slice(&f32s(&h)).unwrap(), rt.buffer_from_slice(&f32s(&sm)).unwrap());
+    let mut o = ShadowOrbitalsLarge::new(&mut rt, n, no, 2, &f32s(&u), &hb, &sb).unwrap();
+    o.enqueue().unwrap();
+    let mut g = vec![0f32; n * n];
+    let mut err = |b: &ocl::Buffer<f32>, m: &DMatrix<f64>| { rt.read_buffer(b, &mut g).unwrap(); g.iter().enumerate().fold(0.0f64, |a, (e, &x)| a.max((x as f64 - m[(e / n, e % n)]).abs())) };
+    let (ed, ew) = (err(&o.d, &d), err(&o.w, &w));
+    let (_, eb, rot) = o.read(&rt).unwrap();
+    let de = eb - 2.0 * hc.trace();
+    let t = std::time::Instant::now();
+    for _ in 0..reps { o.enqueue().unwrap(); }
+    o.read(&rt).unwrap();
+    let ms = t.elapsed().as_secs_f64() * 1e3 / reps as f64;
+    eprintln!("[large {file}] {} atoms, {n} orbitals, {:.0} % nonzero | GPU {ms:.1} ms per step | one CPU core f64: diagonalization {ms_diag:.0} ms, same products {ms_prod:.0} ms | max error D {ed:.1e}, W {ew:.1e}, band energy {de:.1e} Ha | rotation {rot:.1e}", s.crd.len(), nz * 100.0);
+    assert!(ed < 1e-4 && ew < 1e-4, "GPU step of the large system differs from f64");
+}
+
+#[test]
+#[ignore = "uses the GPU for a few seconds"]
+fn gpu_large_279() { gpu_large("Si:9.5", 10); }
+
+#[test]
+#[ignore = "uses the GPU for a few seconds; CPU reference ~20 s"]
+fn gpu_large_849() { gpu_large("Si:14.0", 3); }
+
+/// The trajectory (seed 58) that the GPU run of 64 formic dimers lost: which part of the method fails?
+#[test]
+#[ignore = "diagnostic, CPU, below a minute"]
+fn lost_replica() {
+    let f = "formic_dimer.xyz#58";
+    table(&[(f, "scc", 1500, 0.5), (f, "shadow", 1500, 0.5), (f, "xl32 2 1e9 20 1 100", 1500, 0.5), (f, "xl32 2 1e9 10 1 100 2", 1500, 0.5), (f, "xl32 2 1e9 10 0 100 2", 1500, 0.5)]);
+}
