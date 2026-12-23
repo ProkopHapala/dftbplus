@@ -59,7 +59,7 @@ Reproduce: `cargo test --release --test md_shadow gpu_md_gc_products -- --ignore
 | 5 | Coupled molecules: potential of the carried charges of the others; one extra all-pairs kernel, no loop | new capability | CPU prototype for two waters (`coupled_waters_shadow_md`) |
 | 6 | History of orbitals as f16 differences | less traffic (4 of ~40 matrix transfers) | open, small |
 | 7 | Small gaps: fractional occupations in the same frame, or a flagged eigensolver step | robustness | open |
-| 8 | Large systems, §5 | largest potential | orbital step **done** for route A, §6; assembly, forces and refresh not connected |
+| 8 | Large systems, §5 | largest potential | **done**: full MD step, §7 |
 
 ## 5. Large nanocrystals (Si, diamond, ~1000 atoms)
 
@@ -105,6 +105,66 @@ Orbital step only (D, W, populations, band energy); one step checked against f64
 | Si849 | 2568 | 300 ms | 12-13 s | 4e-6 |
 
 For comparison, the sparse OMM needed 130-190 ms for a whole Si279 step (SCC, orbitals, forces).
-Next for large systems: (a) connect assembly and forces of `methods/sparse`, (b) the refresh in tiled form, (c) sparse H and S in
-`HG` and `SG`: 4 % nonzero at 849 atoms, two of ~7 products become almost free, (d) D and W only on the sparsity pattern of H.
+Superseded for solids by §7, which needs no virtual orbitals and no refresh.
 Reproduce: `cargo test --release --test md_shadow gpu_large -- --ignored --nocapture --test-threads 1`.
+
+## 7. Nanocrystals: full MD step with occupied orbitals only (`methods/sparse/shadow_solid.{rs,cl}`)
+
+**Method.** Neither route of §5 as written, but a mix: dense occupied orbitals, everything else sparse. The virtual space enters only through
+
+    P = sum_v u_v u_v^T / (e_v - e_mid),   e_mid = middle of the occupied band,
+
+made ONCE from the start geometry and cut to near atom pairs. One MD step: guess G from the history; `C -= w_k P (H C - S C L)` with
+fixed Chebyshev weights w_k and multipliers L fixed for the step; Loewdin orthonormalization; K and W on the pair pattern; forces.
+No virtual orbitals, no orbital energies, no frame, hence no refresh. Dense work ~4.5 N^3 multiply-add pairs instead of ~14 N^3.
+Assembly, gamma, repulsion and force contraction are the existing kernels of `sparse_hs.cl` / `sparse_gamma.cl`.
+
+**How sparsity is best used** (CPU trials `md_occupied_only*`, decay `bond_orbital_decay`):
+
+| object | sparse? | evidence |
+|---|---|---|
+| H, S | yes: 12 % of blocks at 279 Si atoms, 5 % at 849 | exact |
+| K, W | yes, on the pattern of H | exact: forces and charges need nothing else |
+| P | yes: 4 A for Si, 2.6 A for diamond | same drift and forces as the full P. It only steers convergence, so cutting it costs no accuracy |
+| orbitals C, bond-localized | **no** | cut-offs of 5-8 A (Si71) and 3-6 A (C71) all fail within 100 fs |
+
+- The orbitals do decay (worst orbital, weight outside 8 A: 5e-4 in Si279, 4e-6 in C247), but C71 cut at 6 A failed as well, although little
+  weight is lost there. So tail size alone does not explain the failure; the cause was not investigated.
+- Inner steps: Si needs 4 (3 fails after ~200 fs), diamond 3 (2 held for 400 fs).
+
+**Charges need a real kernel in large crystals.** With the scalar kernel 0.3 the 849-atom run failed (rms(q-n) > 0.1 e). The largest eigenvalue
+lambda of the charge response grows with size: 3.3 / 5.1 / 6.3 for 71 / 279 / 849 Si atoms (model values); a scalar c is unstable near 1.82 c lambda = 4,
+i.e. lambda ~ 7. `charge_kernel` uses a bond-flow model, K = (1 + b L gamma)^-1, L = Laplacian of the bond graph, one constant b per bond type,
+fitted to two probe calculations. The model reproduces the probes only to 6-23 %, which is enough; the 849-atom run is then stable.
+
+**Results** (GTX 1650, f32, 300 K, 0.5 fs; whole MD step with forces and transfer):
+
+| | orbitals | GPU per MD step | one diagonalization, one core f64 | run | drift, meV/atom/ps | force error at the end |
+|---|---:|---:|---:|---|---:|---:|
+| Si71 | 176 | 1.5-4 ms | 5 ms | 100 fs | -0.08 | 0.04 % |
+| C71 | 176 | 1.2 ms | 4 ms | 100 fs | +0.04 | 0.10 % |
+| Si279 | 768 | 7.5 ms (*) | 210-270 ms | 1 ps | +0.01 | 0.04 % |
+| C247 | 688 | 10 ms | 150 ms | 1 ps | +0.02 | 0.06 % |
+| Si279, 1 fs step, H mass 4 | 768 | (*) | | 1 ps | -0.00 | 0.04 % |
+| C247, 1 fs step, H mass 4 | 688 | 11 ms | | 1 ps | -0.01 | 0.08 % |
+| Si849 | 2568 | 138 ms | 11-13 s | 30 fs | +0.18 (short window) | not measured |
+
+(*) 7.3-7.6 ms in four 100 fs runs; the 1 ps runs averaged 9.3 and 14.7 ms. The GPU also drives the desktop; the cause was not isolated.
+
+- One step against f64 at the same positions and charges: energy 7e-4 meV/atom, forces 4e-6 Ha/A, charges 3e-6 e or better, up to 849 atoms.
+- The sparse OMM needed 130-190 ms per Si279 step. A CPU step needs at least one diagonalization, so the ratio to one core is at least
+  ~28x at 279 and ~80x at 849 atoms on this small GPU. The CPU could use the new algorithm as well; that was not timed.
+- Start: one CPU diagonalization, then self-consistency on the GPU in 12-13 orbital steps (1.9 s for Si849) and the charge kernel (2.4 s).
+- RTX 3090: not measured.
+
+**Where the time goes at 849 atoms:** dense products 75 % (`HC - SC L` 32, projections 17, `C M, C L` 15, corrections 12), sparse H, S, P products
+17 %, K and W 4 %, assembly and forces 3 %. The sparse parts are no longer the bottleneck.
+
+**Limits.** P is tied to the start geometry: vibrations are fine (1 ps tested), melting or bond breaking is not. A gap is required.
+The step stops with an error when the orbital residual exceeds 0.1. Cost is still cubic (N n_occ^2).
+
+**Next.** (1) L of bond-localized orbitals
+is short-ranged; using a cut L only in inner steps 2-4 affects convergence, not the result, and could remove part of the largest item. (2) Why cutting C fails;
+solving that is the way to linear scaling. (3) P without the CPU diagonalization, which dominates the start above ~1000 atoms.
+
+Reproduce: `cargo test --release --test md_shadow gpu_solid -- --ignored --nocapture --test-threads 1`.

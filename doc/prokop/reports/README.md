@@ -69,4 +69,5 @@ overcome, and open issues. Chronological order.
   closed (unconverged = error, Si electron count, smeared path); ordered plan.
 - **2026-12-23_shadow_md_carried_orbitals_gpu.md** — **GPU MD step without eigensolver and SCC**: charges and orbitals
   propagated in time, ~5 matrix products in one launch. GC 43 us per molecule on a GTX 1650 (Jacobi 297 us, one CPU core
-  ~1500 us). Ideas for further speedup and for ~1000-atom nanocrystals.
+  ~1500 us). Ideas for further speedup and for ~1000-atom nanocrystals. §7: full MD step of
+  nanocrystals, Si849 138 ms, Si279 7.5 ms (one CPU diagonalization: 11-13 s, 0.2 s).

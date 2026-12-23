@@ -26,6 +26,7 @@ pub mod omm;
 pub mod resolvent;
 pub mod response;
 pub mod scc;
+pub mod shadow_solid;
 pub mod sparse_dftb;
 pub mod sparse_forces;
 pub mod sparse_system;

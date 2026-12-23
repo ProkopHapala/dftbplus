@@ -151,7 +151,7 @@ QM/QM fragment solver with OpenCL GPU offload. Python utilities (`pyBall/`,
     tests `tests/gpu_resolvent.rs`; CLI demo `scripts/omm_resolvent_demo.rhai`
     (`build_diamond_sphere`, `omm_new/scc/relax_fire/md_nve/vibrations{,_smeared,_dense}`).
 - `src/qmqm/` — multi-fragment QM/QM solver + GPU runtime: `fragment.rs`,
-  `solver.rs`, `mixer.rs`, `xl_charges.rs` (propagated charges for MD, `tests/md_shadow.rs`), `gpu_shadow.{cl,rs}`, `gpu_shadow_common.cl`, `gpu_shadow_large.cl` (MD step without eigensolver: many molecules / one large system), `shifts.rs`, `gamma.rs`, `charges.rs`,
+  `solver.rs`, `mixer.rs`, `xl_charges.rs` (propagated charges for MD, `tests/md_shadow.rs`), `gpu_shadow.{cl,rs}`, `gpu_shadow_common.cl`, `gpu_shadow_large.cl` (MD step without eigensolver: many molecules / one large system; for nanocrystals use `methods/sparse/shadow_solid.{rs,cl}`), `shifts.rs`, `gamma.rs`, `charges.rs`,
   `gpu_driver.rs`, `gpu_runtime.rs`, `gpu_matrix.rs`, `gpu_prep.rs`,
   `gpu_eigen.rs` + `gpu_eigen.cl`/`gpu_tiled_jacobi.cl`/`gpu_block_jacobi.cl`
   (batched Jacobi eigensolvers + `eigsolver_kind` dispatch —
