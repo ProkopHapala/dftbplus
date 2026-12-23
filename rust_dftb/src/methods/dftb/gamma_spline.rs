@@ -117,6 +117,12 @@ impl GammaSpline {
         })
     }
 
+    /// Distance [Bohr] beyond which gamma = 1/r and gamma' = -1/r^2 for all pairs to relative accuracy `eps`. The table reaches much farther.
+    pub fn coulomb_from(&self, eps: f32) -> f64 {
+        let last = self.knots.chunks_exact(4).enumerate().filter(|(_, t)| t.iter().any(|x| x.abs() > eps)).map(|(k, _)| k % self.nk).max();
+        last.map_or(0.0, |k| ((k + 1) as f64 * self.dr).min(self.r_max))
+    }
+
     /// Host reference eval (f64): returns (γ, γ′) in Hartree / Hartree·Bohr⁻¹.
     /// Same formula the device kernel uses — keeps host/device consistent.
     pub fn eval(&self, r: f64, si: usize, sj: usize) -> (f64, f64) {

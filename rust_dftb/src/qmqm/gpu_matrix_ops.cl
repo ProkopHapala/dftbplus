@@ -975,7 +975,8 @@ __kernel void fused_dq_v_hscc_batched(
     __local float* ldq,             // [n_atoms] local Δq
     __local float* lv,              // [n_atoms] local V
     __global const int* active,     // [batch] 0 → replica frozen, early-out
-    __global const int* work_ids    // launch-index → physical slot (identity at full batch)
+    __global const int* work_ids,   // launch-index → physical slot (identity at full batch)
+    __global const float* v_ext     // [batch*n_atoms] potential of the other molecules; zero unless replicas are coupled
 ) {
     const int sid = work_ids[get_group_id(0)];
     const int lid = get_local_id(0);
@@ -1000,7 +1001,7 @@ __kernel void fused_dq_v_hscc_batched(
 
     for (int a = lid; a < n_atoms; a += lsz) {
         __global const float* row = Gb + (size_t)a * n_atoms;
-        float sum = 0.0f;
+        float sum = v_ext[(size_t)sid * n_atoms + a];
         for (int b = 0; b < n_atoms; ++b) sum = fma(row[b], ldq[b], sum);
         lv[a] = sum;
         Vb[a] = sum;

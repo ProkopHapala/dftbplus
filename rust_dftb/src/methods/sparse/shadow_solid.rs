@@ -5,8 +5,8 @@
 //! diag(L), i.e. sparse products only, in the others;
 //! orthonormalization; K, W on the pair pattern; charges, energy, forces. Dense products: `n_exact` with L, 2 x 2 symmetric projections, 2 final.
 //!
-//! The virtual space enters only through P = sum_v u_v u_v^T/(e_v - e_mid), cut to atom pairs within `r_precond` and made ONCE from the
-//! orbitals of the start geometry. P stays valid while the atoms stay near their sites and the gap stays open: not for melting or bond
+//! The virtual space enters only through P = sum_v u_v u_v^T/(e_v - e_mid), cut to atom pairs within `r_precond` and made ONCE at the
+//! start geometry, from a diagonalization (`new`) or from inverses of small regions (`from_guess`). P stays valid while the atoms stay near their sites and the gap stays open: not for melting or bond
 //! breaking, and not for a crystal that rotates as a whole (remove the angular momentum of the start velocities).
 //! `residual` in the result monitors this; the step fails when it exceeds `MAX_RESIDUAL`.
 //!
@@ -32,6 +32,8 @@ const ANG2BOHR: f64 = 1.889_726_133;
 const MAX_RESIDUAL: f32 = 0.1;
 /// Steps between two alignments of the orbital history (25-200 tested over 1.5 ps).
 const ALIGN: usize = 100;
+/// Level shift of the occupied space in the start without diagonalization, Ha.
+const SHIFT: f64 = 5.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ShadowSolidConfig {
@@ -81,6 +83,12 @@ struct Lists {
     pe_host: Vec<f32>,
 }
 
+/// Row block of atom i from the inverse of the region around i, for every i.
+struct Regions { row: Vec<u32>, col: Vec<u32>, val: Vec<f64> }
+impl Regions {
+    fn block(&self, i: usize, j: u32) -> &[f64] { let (a, b) = (self.row[i] as usize, self.row[i + 1] as usize); let k = a + self.col[a..b].binary_search(&j).expect("the region reaches r_precond"); &self.val[k * 16..(k + 1) * 16] }
+}
+
 /// Pattern of blocks (i, j) with |r_ij| < cut(i, j), rows sorted, diagonal included: (row_ptr, col_idx).
 fn pattern(x: &[[f64; 3]], cut: impl Fn(usize, usize) -> f64) -> (Vec<u32>, Vec<u32>) {
     let (mut row, mut col) = (vec![0u32], Vec::new());
@@ -125,6 +133,8 @@ pub struct ShadowSolid {
     pub energy_parts: [f64; 3],
     head: i32,
     edge: [f32; 3],
+    max_residual: f32,
+    frame: Buffer<f32>,
     n_step: usize,
     eps: Buffer<f32>,
     hx: Vec<f32>, hf: Vec<f32>, hg: Vec<f32>, hv: Vec<f32>, hn: Vec<f32>, hq: Vec<f32>, hb: Vec<f32>, hr: Vec<f32>,
@@ -133,6 +143,25 @@ pub struct ShadowSolid {
 impl ShadowSolid {
     /// `cpu` holds a diagonalization (orbitals and energies) at `cpu.coords`, for any reasonable charges; `settle` makes it self-consistent.
     pub fn new(gpu: SparseBsr4Gpu, cpu: &DftbCpu, repulsive: &[Option<RepulsiveSpline>], species_names: &[String], cfg: ShadowSolidConfig) -> Result<Self> {
+        let (n, no) = (cpu.n_orbs, cpu.n_occ);
+        // Preconditioner from the virtual orbitals, f64, once.
+        let (e, v) = (&cpu.eigenvalues, cpu.eigenvectors.columns(no, n - no));
+        let mid = 0.5 * (e[0] + e[no - 1]);
+        Self::check_gap(e[no - 1], e[no])?;
+        let vd = DMatrix::from_fn(n, n - no, |i, j| v[(i, j)] / (e[no + j] - mid));
+        let p = vd * v.transpose();
+        let edge = [mid as f32, (1.0 / (e[no] - mid)) as f32, (1.0 / (e[n - 1] - mid)) as f32];
+        Self::build(gpu, cpu, repulsive, species_names, cfg, &cpu.eigenvectors.columns(0, no).into_owned(), Some(&p), edge)
+    }
+
+    fn check_gap(homo: f64, lumo: f64) -> Result<()> {
+        if lumo - homo > 0.02 { return Ok(()); }
+        Err(DftbError::InvalidInput(format!("ShadowSolid: gap {:.4} Ha; integer occupations need a gap (> 0.02 Ha)", lumo - homo)))
+    }
+
+    /// `occ`: S-orthonormal occupied orbitals [n x n_occ]; `p`: preconditioner before the cut, None = zero.
+    #[allow(clippy::too_many_arguments)]
+    fn build(gpu: SparseBsr4Gpu, cpu: &DftbCpu, repulsive: &[Option<RepulsiveSpline>], species_names: &[String], cfg: ShadowSolidConfig, occ: &DMatrix<f64>, p: Option<&DMatrix<f64>>, edge: [f32; 3]) -> Result<Self> {
         let (na, n, no) = (cpu.n_atoms, cpu.n_orbs, cpu.n_occ);
         if n % 2 != 0 || no == 0 || no >= n || cfg.n_inner == 0 || cfg.n_exact == 0 || !(cfg.skin > 0.0) || cpu.ctx.atom_n_orb.iter().any(|&k| k != 1 && k != 4) {
             return Err(DftbError::InvalidInput(format!("ShadowSolid: n={n} (must be even) n_occ={no} {cfg:?}; atoms must have 1 or 4 orbitals")));
@@ -148,23 +177,16 @@ impl ShadowSolid {
         let onsite: Vec<f32> = species.iter().flat_map(|&s| { let o = &cpu.ctx.species_onsite[s as usize]; [o.e_s as f32, o.e_p as f32, o.e_p as f32, o.e_p as f32] }).collect();
         let orb0: Vec<i32> = cpu.ctx.atom_n_orb.iter().scan(0, |o, &k| { let x = *o; *o += k as i32; Some(x) }).collect();
 
-        // Preconditioner from the virtual orbitals, f64, once.
-        let (e, v) = (&cpu.eigenvalues, cpu.eigenvectors.columns(no, n - no));
-        let mid = 0.5 * (e[0] + e[no - 1]);
-        if !(e[no] - e[no - 1] > 0.02) { return Err(DftbError::InvalidInput(format!("ShadowSolid: gap {:.4} Ha; integer occupations need a gap (> 0.02 Ha)", e[no] - e[no - 1]))); }
-        let vd = DMatrix::from_fn(n, n - no, |i, j| v[(i, j)] / (e[no + j] - mid));
-        let p = vd * v.transpose();
         let (p_row, p_col) = pattern(&cpu.coords, |_, _| cfg.r_precond);
         let mut p_val = vec![0.0f32; p_col.len() * 16];
-        for i in 0..na { for b in p_row[i] as usize..p_row[i + 1] as usize { let j = p_col[b] as usize;
-            for r in 0..cpu.ctx.atom_n_orb[i] as usize { for c in 0..cpu.ctx.atom_n_orb[j] as usize { p_val[b * 16 + r * 4 + c] = p[(orb0[i] as usize + r, orb0[j] as usize + c)] as f32; } } } }
-        let edge = [mid as f32, (1.0 / (e[no] - mid)) as f32, (1.0 / (e[n - 1] - mid)) as f32];
-        let b = &cpu.s * cpu.eigenvectors.columns(0, no);
+        if let Some(p) = p { for i in 0..na { for b in p_row[i] as usize..p_row[i + 1] as usize { let j = p_col[b] as usize;
+            for r in 0..cpu.ctx.atom_n_orb[i] as usize { for c in 0..cpu.ctx.atom_n_orb[j] as usize { p_val[b * 16 + r * 4 + c] = p[(orb0[i] as usize + r, orb0[j] as usize + c)] as f32; } } } } }
+        let b = if p.is_some() { &cpu.s * occ } else { DMatrix::zeros(n, no) }; // without P the frame is set at the end of `from_guess`
         let mut b0 = vec![0.0f32; (n + 3) * ld];
         for i in 0..n { for k in 0..no { b0[i * ld + k] = b[(i, k)] as f32; } }
 
         let mut u0 = vec![0.0f32; (n + 3) * ld];
-        for i in 0..n { for k in 0..no { u0[i * ld + k] = cpu.eigenvectors[(i, k)] as f32; } }
+        for i in 0..n { for k in 0..no { u0[i * ld + k] = occ[(i, k)] as f32; } }
 
         let queue = gpu.runtime().queue().clone();
         let src = format!("#define N {n}\n#define NO {ld}\n#define LN {LN}\n#define RB {RB}\n#define LSZ {}\n#define TK 16\n#define HK {HK}\n{}{}", (LN / RB) * (LN / RB), include_str!("../../qmqm/gpu_shadow_common.cl"), include_str!("shadow_solid.cl"));
@@ -190,7 +212,7 @@ impl ShadowSolid {
             sk_meta: gpu.buf_i32(&sk.meta)?, sk_parm: gpu.buf_f32(&sk.parm)?, sk_ctrl: gpu.buf_f32(&sk.ctrl)?, rep_off: gpu.buf_i32(&rep.0)?, rep_data: gpu.buf_f32(&rep.1)?,
             p_row: gpu.buf_u32(&p_row)?, p_col: gpu.buf_u32(&p_col)?, p_val: gpu.buf_f32(&p_val)?,
             xyzu: at4()?, dn: gpu.zero_f32(na)?, dq: gpu.zero_f32(na)?, dd: gpu.zero_f32(na)?, v: gpu.zero_f32(na)?, gf: at4()?, gf2: at4()?, f: [at4()?, at4()?, at4()?, at4()?, at4()?],
-            hist, u, c, hc, sc, t, a, r, m, l, band: gpu.zero_f32(ld)?, res: gpu.zero_f32(n_res)?,
+            max_residual: MAX_RESIDUAL, frame, hist, u, c, hc, sc, t, a, r, m, l, band: gpu.zero_f32(ld)?, res: gpu.zero_f32(n_res)?,
             hx: species.iter().flat_map(|&s| [0.0, 0.0, 0.0, cpu.gamma_table.hubbard_u[s as usize] as f32]).collect(),
             hf: vec![0.0; 4 * na], hg: vec![0.0; 4 * na], hv: vec![0.0; na], hn: vec![0.0; na], hq: vec![0.0; na], hb: vec![0.0; ld], hr: vec![0.0; n_res],
             lists, k_guess, k_band, k_frame, k_turn, seq: Vec::new(), energy_parts: [0.0; 3], head: 0, edge, n_step: 0, eps: gpu.zero_f32(ld)?, prog, cfg, n_atom: na, n, ld, q0: cpu.q0.clone(), gamma: cpu.gamma_mat.clone(), species, sk, repulsive: repulsive.to_vec(), rep_max_int: rep.2, gpu,
@@ -344,8 +366,8 @@ impl ShadowSolid {
         g.read_f32(&l.pe_rep, &mut l.pe_host)?;
         rt.prof_tick("read");
         let residual = self.hr.iter().fold(0.0f32, |a, &b| if b.is_nan() || a.is_nan() { f32::NAN } else { a.max(b) });
-        if !(residual < MAX_RESIDUAL) {
-            return Err(DftbError::SccNotConverged(format!("ShadowSolid: orbital residual {residual:.2e} > {MAX_RESIDUAL}: the carried orbitals left the ground state; use more inner steps, a longer preconditioner range or a smaller time step ({:?})", self.cfg)));
+        if !(residual < self.max_residual) {
+            return Err(DftbError::SccNotConverged(format!("ShadowSolid: orbital residual {residual:.2e} > {}: the carried orbitals left the ground state; use more inner steps, a longer preconditioner range or a smaller time step ({:?})", self.max_residual, self.cfg)));
         }
         // E = Tr D H[n] - sum q0 V - 1/2 sum (n - q0) V + E_rep
         let charge: f64 = (0..na).map(|i| -(self.hv[i] as f64) * (self.q0[i] + 0.5 * (n[i] - self.q0[i]))).sum();
@@ -369,6 +391,189 @@ impl ShadowSolid {
             mix.mix(&mut n, &r.charges, &d);
         }
         Err(DftbError::SccNotConverged(format!("ShadowSolid::settle: rms(q-n)={rms:.2e} e after {max_iter} iterations (tol {tol:.1e})")))
+    }
+
+    /// Ground state at `cpu.coords` WITHOUT diagonalizing the n x n matrix. `guess` [n x n_occ]: one orbital per bond, few nonzeros per column, not
+    /// orthonormal. (1) Generalized eigenproblem in the space of the guess: half the size, its matrices come from sparse products. (2) Rounds of
+    /// orbital steps, each round with a new preconditioner: rows of atom i = rows of the inverse of H - e_mid S + SHIFT S D S (occupied levels
+    /// far up, D from the current orbitals) restricted to the atoms within `region` (Angstrom) of i. The regions are independent.
+    /// Returns the engine, the last result, its charges and the number of steps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_guess(gpu: SparseBsr4Gpu, cpu: &mut DftbCpu, repulsive: &[Option<RepulsiveSpline>], species_names: &[String], cfg: ShadowSolidConfig, guess: &DMatrix<f64>, n0: &[f64], region: f64, tol: f64) -> Result<(Self, ShadowSolidResult, Vec<f64>, usize)> {
+        const ROUND: usize = 3; // steps with the first and with the second P; the third is kept
+        const MAX_STEPS: usize = 60;
+        let (n, no, na) = (cpu.n_orbs, cpu.n_occ, cpu.n_atoms);
+        if guess.shape() != (n, no) || n0.len() != na || !(region >= cfg.r_precond) { return Err(DftbError::InvalidInput(format!("ShadowSolid::from_guess: guess {:?}, expected ({n}, {no}); {} charges; region {region} must reach r_precond {}", guess.shape(), n0.len(), cfg.r_precond))); }
+        let clock = std::env::var_os("RUST_DFTB_TIMING").map(|_| std::time::Instant::now());
+        let tick = |what: &str| if let Some(t) = &clock { eprintln!("[solid start] {:8.0} ms: {what}", t.elapsed().as_secs_f64() * 1e3); };
+        let h = cpu.hamiltonian_at(n0);
+        tick("H on the host");
+        let nz: Vec<Vec<(usize, f64)>> = (0..no).map(|k| (0..n).filter(|&i| guess[(i, k)] != 0.0).map(|i| (i, guess[(i, k)])).collect()).collect();
+        let inner = |m: &DMatrix<f64>| { // Bt M B
+            let mut o = DMatrix::zeros(no, no);
+            for l in 0..no {
+                let mut v = nalgebra::DVector::<f64>::zeros(n);
+                for &(j, y) in &nz[l] { v.axpy(y, &m.column(j), 1.0); }
+                for k in 0..no { o[(k, l)] = nz[k].iter().map(|&(i, x)| x * v[i]).sum::<f64>(); }
+            }
+            o
+        };
+        let ch = inner(&cpu.s).cholesky().ok_or_else(|| DftbError::InvalidInput("ShadowSolid::from_guess: the guess orbitals are linearly dependent".into()))?;
+        let mut a = inner(&h);
+        let l = ch.l_dirty();
+        if !l.solve_lower_triangular_mut(&mut a) { return Err(DftbError::InvalidInput("ShadowSolid::from_guess: singular overlap of the guess".into())); }
+        a.transpose_mut();
+        if !l.solve_lower_triangular_mut(&mut a) { return Err(DftbError::InvalidInput("ShadowSolid::from_guess: singular overlap of the guess".into())); }
+        tick("guess matrices");
+        let (e, mut y) = crate::core::eigh::symmetric_eigh(a)?;
+        tick("eigenproblem of the guess");
+        if !l.tr_solve_lower_triangular_mut(&mut y) { return Err(DftbError::InvalidInput("ShadowSolid::from_guess: singular overlap of the guess".into())); }
+        let mut c = DMatrix::zeros(n, no);
+        for k in 0..no { let (y, mut c) = (y.column(k), c.column_mut(k)); for (l, z) in nz.iter().enumerate() { for &(i, x) in z { c[i] += x * y[l]; } } }
+        let mid = 0.5 * (e[0] + e[no - 1]);
+        let work = ShadowSolidConfig { n_inner: cfg.n_inner.max(3), n_exact: cfg.n_inner.max(3), ..cfg };
+        let mut s = Self::build(gpu, cpu, repulsive, species_names, work, &c, None, [mid as f32, 1.0, 0.0])?;
+        s.max_residual = 10.0;
+        tick("engine");
+        let x = cpu.coords.clone();
+        let (mut q, mut mix, mut it, mut rms) = (n0.to_vec(), BroydenMixer::new(na, 0.25), 0, f64::INFINITY);
+        let mut r = s.step(&x, &q)?; // P = 0: leaves S C on the device
+        let mut regions = None;
+        for round in 0..3 {
+            regions = Some(s.local_preconditioner(cpu, &q, mid, region)?);
+            tick("preconditioner");
+            for k in 0.. {
+                if round < 2 && k == ROUND { break; }
+                if it == MAX_STEPS { return Err(DftbError::SccNotConverged(format!("ShadowSolid::from_guess: rms(q-n)={rms:.2e} e, residual {:.1e} after {it} steps (tol {tol:.1e})", r.residual))); }
+                r = s.step(&x, &q)?; s.restart_history()?; it += 1;
+                let d: Vec<f64> = r.charges.iter().zip(&q).map(|(a, b)| a - b).collect();
+                rms = (d.iter().map(|x| x * x).sum::<f64>() / na as f64).sqrt();
+                if round == 2 && rms < tol && (r.residual as f64) < 10.0 * tol { break; }
+                if round > 0 || k + 1 == ROUND { mix.mix(&mut q, &r.charges, &d); }
+            }
+            tick("orbital steps");
+        }
+        s.sc.cmd().copy(&s.frame, None, None).enq().map_err(map_ocl_err)?;
+        let h = cpu.hamiltonian_at(&q);
+        let lumo = s.lowest_virtual(cpu, &h, &regions.expect("three rounds ran"), 200)?;
+        let homo = s.hb[..no].iter().fold(f32::MIN, |a, &b| a.max(b)) as f64; // the multipliers are nearly diagonal
+        tick(&format!("levels: band centre {mid:.4}, highest occupied {homo:.4}, lowest virtual {lumo:.4} Ha"));
+        Self::check_gap(homo, lumo)?;
+        s.edge[1] = (1.0 / (lumo - mid)) as f32;
+        (s.cfg, s.max_residual) = (cfg, MAX_RESIDUAL);
+        s.bind()?;
+        Ok((s, r, q, it))
+    }
+
+    /// New `p_val` and `edge` from region inverses. Needs S C of the last step in `sc`.
+    fn local_preconditioner(&mut self, cpu: &mut DftbCpu, q: &[f64], mid: f64, region: f64) -> Result<Regions> {
+        let (na, x) = (self.n_atom, cpu.coords.clone());
+        let h = cpu.hamiltonian_at(q);
+        let (row, col) = pattern(&x, |_, _| 2.0 * region); // S D S on all pairs that share a region
+        let find = |i: usize, j: usize| -> usize { let (a, b) = (row[i] as usize, row[i + 1] as usize); a + col[a..b].binary_search(&(j as u32)).expect("pair inside a region is on the pattern of twice its radius") };
+        let mut pairs: Vec<i32> = Vec::new();
+        for i in 0..na { for b in row[i] as usize..row[i + 1] as usize { let j = col[b] as usize; if j >= i { pairs.extend([i as i32, j as i32, b as i32, find(j, i) as i32]); } } }
+        let (k, w) = (self.gpu.zero_f32(col.len() * 16)?, self.gpu.zero_f32(col.len() * 16)?);
+        let kd = Kernel::builder().program(&self.prog).name("sg_density").queue(self.gpu.runtime().queue().clone()).global_work_size(pairs.len() / 4 * 32).local_work_size(32)
+            .arg(&self.gpu.buf_i32(&pairs)?).arg(&self.orb0).arg(&self.norb).arg(&self.sc).arg(&self.sc).arg(&k).arg(&w).build().map_err(map_ocl_err)?;
+        unsafe { kd.enq().map_err(map_ocl_err)?; }
+        let mut sds = vec![0.0f32; col.len() * 16];
+        self.gpu.read_f32(&k, &mut sds)?;
+        let orb: Vec<(usize, usize)> = cpu.ctx.atom_n_orb.iter().scan(0usize, |o, &m| { let a = *o; *o += m as usize; Some((a, m as usize)) }).collect();
+        let (near_row, near_col) = pattern(&x, |_, _| region);
+        let (p_row, p_col) = pattern(&x, |_, _| self.cfg.r_precond);
+        // One region per atom, independent of each other: blocks (i, j) for all j of the region.
+        let s_ref = &cpu.s;
+        let solve = |i: usize| -> Result<Vec<f64>> {
+            let at: Vec<usize> = near_col[near_row[i] as usize..near_row[i + 1] as usize].iter().map(|&j| j as usize).collect();
+            let off: Vec<usize> = at.iter().scan(0, |o, &a| { let x = *o; *o += orb[a].1; Some(x) }).collect();
+            let m = off.last().unwrap() + orb[*at.last().unwrap()].1;
+            let mut y = DMatrix::<f64>::zeros(m, m);
+            for (&a, &oa) in at.iter().zip(&off) { for (&b, &ob) in at.iter().zip(&off).filter(|(b, _)| **b <= a) { // lower triangle
+                let g = &sds[find(a, b) * 16..];
+                for r in 0..orb[a].1 { for c in 0..orb[b].1 { let (u, v) = (orb[a].0 + r, orb[b].0 + c); y[(oa + r, ob + c)] = h[(u, v)] - mid * s_ref[(u, v)] + SHIFT * g[r * 4 + c] as f64; } }
+            } }
+            let ch = y.cholesky().ok_or_else(|| DftbError::SccNotConverged(format!("ShadowSolid::from_guess: H - e_mid S is not positive outside the occupied space in the region of atom {i} ({m} orbitals): the guess is too poor, or there is no gap")))?;
+            let me = at.iter().position(|&a| a == i).unwrap();
+            let mut e = DMatrix::<f64>::zeros(m, orb[i].1);
+            for r in 0..orb[i].1 { e[(off[me] + r, r)] = 1.0; }
+            ch.solve_mut(&mut e);
+            let mut p = vec![0.0f64; at.len() * 16];
+            for l in 0..at.len() { for r in 0..orb[i].1 { for c in 0..orb[at[l]].1 { p[l * 16 + r * 4 + c] = e[(off[l] + c, r)]; } } }
+            Ok(p)
+        };
+        let nt = std::thread::available_parallelism().map_or(1, |x| x.get()).min(4); // a start, not a loop: a few threads are enough
+        let parts: Vec<Result<Vec<f64>>> = std::thread::scope(|sc| {
+            let h: Vec<_> = (0..nt).map(|t| { let solve = &solve; sc.spawn(move || { let mut v = Vec::new(); for i in t * na / nt..(t + 1) * na / nt { v.extend(solve(i)?); } Ok(v) }) }).collect();
+            h.into_iter().map(|h| h.join().expect("region thread panicked")).collect()
+        });
+        let mut val = Vec::with_capacity(near_col.len() * 16);
+        for x in parts { val.extend(x?); }
+        let g = Regions { row: near_row, col: near_col, val };
+        let mut v = vec![0.0f32; p_col.len() * 16]; // cut to r_precond and symmetrized: rows i and j come from different regions
+        for i in 0..na { for b in p_row[i] as usize..p_row[i + 1] as usize { let (x, y) = (g.block(i, p_col[b]), g.block(p_col[b] as usize, i as u32)); for r in 0..4 { for c in 0..4 { v[b * 16 + r * 4 + c] = (0.5 * (x[r * 4 + c] + y[c * 4 + r])) as f32; } } } }
+        self.gpu.write_f32(&self.p_val, &v)?;
+        let lumo = self.lowest_virtual(cpu, &h, &g, 10)?; // crude: it only sets the step weights of this round
+        self.edge = [mid as f32, (1.0 / (lumo - mid)) as f32, 0.0]; // upper end of the spectrum at infinity: a safe bound
+        self.bind()?;
+        Ok(g)
+    }
+
+    /// Lowest virtual level = lowest eigenvalue of H + SHIFT S D S, D from S C on the device: conjugate gradients on the Rayleigh quotient,
+    /// preconditioned by the uncut region rows (P cut to `r_precond` needs hundreds of steps). An upper bound at any time.
+    /// `max_iter` <= 10: crude; otherwise it must settle to 1e-3 Ha.
+    fn lowest_virtual(&self, cpu: &DftbCpu, h: &DMatrix<f64>, g: &Regions, max_iter: usize) -> Result<f64> {
+        type V = nalgebra::DVector<f64>;
+        let (n, ld) = (self.n, self.ld);
+        let mut sc = vec![0.0f32; n * ld];
+        self.gpu.read_f32(&self.sc, &mut sc)?;
+        let atom: Vec<usize> = cpu.ctx.atom_n_orb.iter().enumerate().flat_map(|(a, &m)| vec![a; m as usize]).collect();
+        let first: Vec<usize> = (0..self.n_atom).map(|a| atom.iter().position(|&b| b == a).unwrap()).collect();
+        let mul = |y: &V| -> V { let mut z = V::zeros(n); for i in 0..n { let a = atom[i]; for b in g.row[a] as usize..g.row[a + 1] as usize { let j = g.col[b] as usize; for c in 0..cpu.ctx.atom_n_orb[j] as usize { z[i] += g.val[b * 16 + (i - first[a]) * 4 + c] * y[first[j] + c]; } } } z };
+        let nz: Vec<Vec<(usize, f64, f64)>> = (0..n).map(|j| (0..n).filter(|&i| cpu.s[(i, j)] != 0.0 || h[(i, j)] != 0.0).map(|i| (i, h[(i, j)], cpu.s[(i, j)])).collect()).collect();
+        let hs = |y: &V| -> (V, V) {
+            let mut o = vec![0.0f32; ld];
+            for i in 0..n { let yi = y[i] as f32; for (o, c) in o.iter_mut().zip(&sc[i * ld..]) { *o += *c * yi; } }
+            let (mut z, mut s) = (V::zeros(n), V::zeros(n));
+            for i in 0..n {
+                for &(j, h, w) in &nz[i] { z[i] += h * y[j]; s[i] += w * y[j]; }
+                z[i] += SHIFT * sc[i * ld..(i + 1) * ld].iter().zip(&o).map(|(c, o)| c * o).sum::<f32>() as f64;
+            }
+            (z, s)
+        };
+        let mut y = mul(&V::from_fn(n, |i, _| ((i * 7919 % 101) as f64 - 50.0) / 50.0));
+        let (mut hy, mut sy) = hs(&y);
+        let (mut old, mut e0): (Option<(V, V, V)>, _) = (None, hy.dot(&y) / sy.dot(&y));
+        let mut trace = Vec::new();
+        for it in 0..max_iter {
+            let w = mul(&(&hy - &sy * e0));
+            let (hw, sw) = hs(&w);
+            let mut b = vec![(y, hy, sy), (w, hw, sw)];
+            b.extend(old.take());
+            for (a, ha, sa) in b.iter_mut() { let f = 1.0 / sa.dot(a).sqrt(); *a *= f; *ha *= f; *sa *= f; }
+            let m = b.len();
+            let ch = DMatrix::from_fn(m, m, |i, j| b[i].0.dot(&b[j].2)).cholesky().ok_or_else(|| DftbError::SccNotConverged(format!("ShadowSolid: search for the lowest virtual level broke down at {e0:.6} Ha, iteration {it}")))?;
+            let li = ch.l().try_inverse().expect("a Cholesky factor is regular");
+            let e = nalgebra::SymmetricEigen::new(&li * DMatrix::from_fn(m, m, |i, j| 0.5 * (b[i].0.dot(&b[j].1) + b[j].0.dot(&b[i].1))) * li.transpose());
+            let k = e.eigenvalues.imin();
+            let x = li.transpose() * e.eigenvectors.column(k);
+            let sum = |from: usize| -> (V, V, V) { let mut o = (V::zeros(n), V::zeros(n), V::zeros(n)); for i in from..m { o.0.axpy(x[i], &b[i].0, 1.0); o.1.axpy(x[i], &b[i].1, 1.0); o.2.axpy(x[i], &b[i].2, 1.0); } o };
+            e0 = e.eigenvalues[k];
+            old = Some(sum(1));
+            (y, hy, sy) = sum(0);
+            trace.push(e0);
+            if std::env::var_os("RUST_DFTB_TIMING").is_some() && max_iter > 10 && it % 10 == 9 { eprintln!("[solid start] lowest virtual level, iteration {}: {e0:.5} Ha", it + 1); }
+            if it >= 10 && trace[it - 10] - e0 < 1e-3 { return Ok(e0); } // the level falls in uneven steps: judge over 10
+        }
+        if max_iter <= 10 { return Ok(e0); }
+        Err(DftbError::SccNotConverged(format!("ShadowSolid: lowest virtual level not settled after {max_iter} iterations, last values {:.5?}", &trace[max_iter - 4..])))
+    }
+
+    /// Largest off-diagonal multiplier of the last step, Ha: how far the orbitals are from eigenvectors.
+    pub fn off_diagonal(&self) -> Result<f32> {
+        let mut a = vec![0.0f32; self.ld * self.ld];
+        self.gpu.read_f32(&self.a, &mut a)?;
+        Ok(a.iter().enumerate().filter(|(i, _)| i / self.ld != i % self.ld).fold(0.0, |m, (_, x)| m.max(x.abs())))
     }
 
     /// Kernel for `XlCharges` from a bond-flow model of the charge response. In a gapped solid charge moves between bonded atoms in

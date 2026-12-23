@@ -38,6 +38,7 @@ pub mod pbc_cell;
 pub mod gpu_cdft;
 pub use crate::core::charges;
 pub mod solver;
+pub mod gpu_couple;
 pub mod gpu_shadow;
 pub mod xl_charges;
 

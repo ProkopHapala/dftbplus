@@ -220,3 +220,63 @@ the same systems do not.
 2. Several crystals or replicas in one launch, for the same reason.
 3. Start without the CPU diagonalization, which dominates short runs above ~1000 atoms.
 4. Why cutting the localized orbitals fails. The free rotation found here is a candidate (localized orbitals were cut without any frame); not tested.
+
+## 9. Coupled molecules, start without diagonalization, localized orbitals
+
+### 9.1 Coupled molecules on the GPU
+
+Replicas of a batch become molecules of one cluster (`GpuDftb::couple_replicas`). Each stays its own small quantum system; its H contains the
+potential of the carried charges of all others. No SCC over the cluster. Every atom gathers from all others, no cut-off, no neighbour list.
+
+| droplet, GTX 1650, 0.5 fs | ms/step | us per molecule | run | drift, meV/atom/ps |
+|---|---:|---:|---|---:|
+| 512 waters | 1.1-1.2 | 2.1-2.3 | 1 ps | -0.19 |
+| 4096 waters | 11.6 | 2.8 | 30 fs | too short (start transient) |
+
+Two waters against f64 at charges that are not self-consistent: dE 2.4e-3 meV, forces 2.6e-6 Ha/A, charges 5e-7 e.
+
+- **Against one CPU core: roughly 15x for water, not 100x.** Water has 6 orbitals: one f64 step takes 8 us per molecule on the CPU, and a vectorized
+  direct sum of the potential of 12288 atoms 52 ms. (Estimate for 4096 waters: 33 ms + potential 52 ms + forces assumed 1-2x that.) A CPU code with
+  a cut-off or multipoles would be faster still.
+- 70 % of the step at 4096 waters is the pair sum, 46 G pairs/s. It grows as N^2; larger clusters need a hierarchical far field.
+- Two things mattered for its speed: 8 partners loaded at once (latency), and the gamma table used only where gamma differs from 1/r
+  (`GammaSpline::coulomb_from`; the table itself reaches 21 A).
+- Not included: exchange repulsion and dispersion between molecules beyond the listed Lennard-Jones pairs (tested with TIP3P O-O only), charge transfer,
+  periodic images. The cause of the -0.19 drift was not investigated.
+
+### 9.2 Start of a crystal without diagonalization
+
+`ShadowSolid::from_guess`: one hybrid orbital per bond -> eigenproblem in that space (half the size, matrices from sparse products) -> 13-14 orbital steps
+with P rebuilt three times. Row i of P comes from the inverse of H - e_mid S + shift S D S in a 6 A region around atom i (~110 orbitals), so
+the regions are independent.
+
+| Si849 | with diagonalization | without |
+|---|---:|---:|
+| matrices on the CPU, preparation, diagonalization | 26.3 s | 0.04 s |
+| start of the engine + self-consistent charges | 2.2 s | 4.8 s |
+| **total** | **28.5 s** | **4.8 s** |
+
+One run each on a machine in use; one CPU core, except up to 4 threads for the regions. No gain at 279 atoms. Same energy to 1e-4 meV/atom (CPU f64
+prototype); MD of 1 ps for Si279 and C247 as good as with the old start (drift +0.01 / +0.02, force error 0.04 / 0.06 %). Those runs came before
+the last change, which only made the estimate of the lowest virtual level exact (now -0.0851 Ha for Si279, equal to the diagonalization); 100 fs runs were
+repeated after it. The method needs one two-electron bond per occupied orbital: no lone pairs or pi systems without another guess.
+
+### 9.3 Localized orbitals (towards linear scaling): works, but is not accurate enough
+
+f64 CPU prototype (`md_localized_*`). Each bond orbital is zero outside a sphere. Earlier attempts failed because of three separate defects; all are needed:
+1. an energy functional that is variational under the cut, without orthonormalization (Kim-Mauri-Galli, 2 - O instead of the inverse overlap);
+2. a preconditioner inverted inside each sphere; cutting the global one overshoots and diverges;
+3. a weak pull of the orbitals to their start (10 % per step). Without it the energy drifts at -1 (Si71) and -3 (C71) meV/atom/ps.
+
+| | radius | C kept | force error | drift, meV/atom/ps |
+|---|---:|---:|---:|---:|
+| Si71 | 8 A | 80 % | 0.3 % | +0.01 (400 fs) |
+| Si71 | 6 A | 45 % | 5.3 % | +0.00 (400 fs) |
+| C71 | 5 A | 74 % | 1.6 % | -0.00 (400 fs) |
+| C71 | 4 A | 47 % | 7.0 % | +0.02 (400 fs) |
+| Si279 | 8 A | 33 % | 1.4 % | -0.24 (60 fs) |
+
+So the free rotation was a real cause of the earlier failure, but not the only one. The dynamics is stable; the accuracy is the limit: ~1 % force error needs ~8 A
+in Si, about 110 atoms per orbital, so nothing is gained below a few thousand atoms (estimate). Not worth a GPU version for ~1000 atoms.
+
+**Next:** larger molecules in the coupled cluster (more quantum work per pair); a hierarchical far field; RTX 3090 measurement.

@@ -267,6 +267,7 @@ pub struct GpuSccPlan {
     pub q_gpu: Buffer<f32>,  // current charges [batch*n_atoms]
     pub dq: Buffer<f32>,     // delta charges [batch*n_atoms]
     pub v: Buffer<f32>,      // gamma potential [batch*n_atoms]
+    pub v_ext: Buffer<f32>,  // potential of the other molecules [batch*n_atoms], added to v; zero unless replicas are coupled
     pub h_scc: Buffer<f32>,  // SCC Hamiltonian [batch*nn]
     pub temp: Buffer<f32>,   // GEMM temp [batch*nn]
     pub hp: Buffer<f32>,     // orthogonalized H [batch*nn]
@@ -573,6 +574,7 @@ impl GpuSccPlan {
         let q_gpu = rt.zero_buffer::<f32>(batch * n_atoms)?;
         let dq = rt.zero_buffer::<f32>(batch * n_atoms)?;
         let v = rt.zero_buffer::<f32>(batch * n_atoms)?;
+        let v_ext = rt.zero_buffer::<f32>(batch * n_atoms)?;
         let h_scc = rt.zero_buffer::<f32>(batch * nn)?;
         let temp = rt.zero_buffer::<f32>(batch * nn)?;
         let hp = rt.zero_buffer::<f32>(batch * nn)?;
@@ -661,6 +663,7 @@ impl GpuSccPlan {
             .arg_local::<f32>(n_atoms)
             .arg(&active) // [14] active mask
             .arg(&work_ids) // [15] launch-domain mapping (T06)
+            .arg(&v_ext) // [16]
             .build()
             .map_err(map_ocl_err)?;
 
@@ -1761,6 +1764,7 @@ impl GpuSccPlan {
             q_gpu,
             dq,
             v,
+            v_ext,
             h_scc,
             temp,
             hp,

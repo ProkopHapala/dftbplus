@@ -63,7 +63,7 @@ single-precision f32; CPU reference is f64.
   `doc/prokop/reports/2026-12-13_matrix_free_resolvent_omm_gpu.md`.
 - **shadow_solid.rs / shadow_solid.cl** — shadow MD of gapped nanocrystals: carried charges and occupied orbitals, no
   eigensolver, no SCC loop. Sparse H, S, K, W and a fixed short-range preconditioner; dense orbitals (cubic). Si279 5.7 ms,
-  Si849 78 ms per MD step on a GTX 1650. Needs one diagonalization at the start, a gap, and atoms that stay near their
+  Si849 78 ms per MD step on a GTX 1650. Start with one diagonalization (`new`) or without (`from_guess`, bond orbitals). Needs a gap, and atoms that stay near their
   sites. Tests: `tests/md_shadow.rs` (`gpu_solid_*`); report `2026-12-23_shadow_md_carried_orbitals_gpu.md` §7.
 - **sparse_dftb.rs** — `SparseDftb` production owner for the masked-SpGEMM
   purification family (TC2/DMM/frozen Hessian ladders). See the topical audit

@@ -172,6 +172,8 @@ pub struct GpuDftb {
     state_fresh: bool,
     /// Carried orbitals of shadow MD (`shadow_start`), None outside it.
     shadow: Option<crate::qmqm::gpu_shadow::ShadowOrbitals>,
+    /// Replicas coupled into one cluster (`couple_replicas`), None = independent.
+    couple: Option<crate::qmqm::gpu_couple::Couple>,
 
     // Host scratch (per-geometry / per-force; never reallocated)
     scratch_ang: Vec<f32>,
@@ -288,7 +290,7 @@ impl GpuDftb {
         }
 
         let ham = rt.build_program(HAM_SOURCE)?;
-        let force = rt.build_program(&force_src)?;
+        let force = rt.build_program(&format!("{force_src}\n{}", include_str!("gpu_couple.cl")))?;
 
         let buf_h0 = rt.zero_buffer::<f32>(batch * n * n)?;
         let s_ident = build_s_identity_init(&gpu_batch.fragments, gpu_batch.total_h_elements);
@@ -808,6 +810,7 @@ impl GpuDftb {
             frozen: vec![false; n_atoms],
             state_fresh: false,
             shadow: None,
+            couple: None,
             scratch_ang: coords_ang,
             scratch_bohr: coords_bohr.clone(),
             scratch_f: vec![0.0; 3 * batch * n_atoms],
@@ -1111,6 +1114,23 @@ impl GpuDftb {
         Ok(())
     }
 
+    /// From now on the replicas are molecules of ONE cluster: `shadow_step` adds the potential of the carried charges of all other molecules to H,
+    /// and Coulomb and Lennard-Jones forces between molecules. `lj` = (element, element, eps [Ha], sigma [A]); pairs not listed have none.
+    /// Energies returned per molecule then contain half of its interaction with the others; their sum is the energy of the cluster.
+    /// Only `shadow_step` updates that potential; do not mix with `scc`/`eval` afterwards.
+    pub fn couple_replicas(&mut self, lj: &[(&str, &str, f64, f64)]) -> Result<()> {
+        let ns = self.n_species as usize;
+        let mut t = vec![0f32; 2 * ns * ns];
+        for &(a, b, eps, sigma) in lj {
+            let find = |e: &str| self.species.iter().position(|s| s == e).map(|i| self.atom_sp[i] as usize).ok_or_else(|| DftbError::InvalidInput(format!("couple_replicas: no element {e} in {:?}", self.species)));
+            let (i, j) = (find(a)?, find(b)?);
+            for k in [i * ns + j, j * ns + i] { t[2 * k] = (4.0 * eps) as f32; t[2 * k + 1] = (sigma * ANG2BOHR).powi(2) as f32; }
+        }
+        let b = crate::qmqm::gpu_couple::CoupleBuffers { coords_bohr: &self.buf_coords_bohr, species: &self.buf_atom_species, n: &self.plan.q_gpu, q: &self.plan.q_new, q0: &self.buf_q0, spline: &self.buf_gamma_spl, v_ext: &self.plan.v_ext };
+        self.couple = Some(crate::qmqm::gpu_couple::Couple::new(&self.rt, &self._force, self.n_atoms, self.batch, ns, (self.gamma_spl.nk, self.gamma_spl.dr, self.gamma_spl.coulomb_from(1e-7)), &t, b)?);
+        Ok(())
+    }
+
     /// One shadow MD evaluation at positions `x` and carried charges `n`: energy, forces, output charges.
     /// No eigensolver, no basis repair, no SCC; every kernel is queued before the first read.
     pub fn shadow_step(&mut self, x: &[[f64; 3]], n: &[f32]) -> Result<(Vec<f64>, Vec<f32>, Vec<f32>)> {
@@ -1122,6 +1142,7 @@ impl GpuDftb {
         self.coords_dirty = false;
         self.md_armed = false;
         self.assemble()?;
+        if let Some(c) = &self.couple { c.enqueue_potential()?; self.rt.prof_tick("shadow.couple_v"); }
         self.plan.enq_hamiltonian(&mut self.rt)?;
         self.rt.prof_tick("shadow.hamiltonian");
         sh.enqueue()?;
@@ -1129,8 +1150,9 @@ impl GpuDftb {
         self.plan.enq_energy_tails()?;
         self.rt.prof_tick("shadow.energy");
         self.enqueue_pair_forces()?;
-        self.rt.read_buffer(&self.buf_forces, &mut self.scratch_f)?;
         self.rt.prof_tick("shadow.forces");
+        if let Some(c) = &self.couple { c.enqueue_force()?; self.rt.prof_tick("shadow.couple_f"); }
+        self.rt.read_buffer(&self.buf_forces, &mut self.scratch_f)?;
         let mut st = vec![0f32; 2 * self.batch];
         self.rt.read_buffer(&sh.stat, &mut st)?;
         self.rt.read_buffer(&self.plan.q_new, &mut self.scratch_qd)?;
@@ -1141,6 +1163,7 @@ impl GpuDftb {
                 return Err(DftbError::SccNotConverged(format!("shadow_step: replica {b} E={e} Ha, occupied-virtual rotation {} (limit 0.3): the carried orbitals lost the ground state", st[2 * b + 1])));
             }
         }
+        if let Some(c) = self.couple.as_mut() { c.add(&self.rt, &mut self.scratch_f, &mut e)?; }
         self.shadow = Some(sh);
         Ok((e, self.scratch_f.clone(), self.scratch_qd.clone()))
     }

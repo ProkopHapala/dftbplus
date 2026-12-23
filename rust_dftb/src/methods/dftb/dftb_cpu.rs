@@ -73,6 +73,9 @@ pub struct DftbCpu {
     pub n_atoms: usize,
     pub n_orbs: usize,
     cutoff_bohr: f64,
+    /// `update_geometry` builds H0, S and gamma but does not prepare a diagonalization (two dense triangular solves, 11 s for 2568 orbitals on
+    /// one core). `solve_scc` then fails.
+    pub matrices_only: bool,
 
     // ─── Per-geometry (rebuilt in update_geometry()) ──────────────────
     pub coords: Vec<[f64; 3]>,
@@ -318,6 +321,7 @@ impl DftbCpu {
             n_atoms,
             n_orbs,
             cutoff_bohr,
+            matrices_only: false,
             coords: vec![[0.0; 3]; n_atoms],
             coords_bohr: vec![[0.0; 3]; n_atoms],
             neigh: NeighborList {
@@ -490,6 +494,9 @@ impl DftbCpu {
             }
         }
 
+        if self.matrices_only {
+            self.h0_prime = DMatrix::zeros(0, 0); // solve_scc checks this
+        } else {
         // 3. Cholesky of S (M2: use preallocated s_copy)
         self.s_copy.copy_from(&self.s);
         let chol = nalgebra::linalg::Cholesky::new(self.s_copy.clone()).ok_or_else(|| {
@@ -506,6 +513,7 @@ impl DftbCpu {
             .solve_lower_triangular(&m.transpose())
             .ok_or_else(|| DftbError::InvalidInput("L·N = Mᵀ solve failed".into()))?;
         self.h0_prime = n_mat.transpose();
+        }
 
         // 5. Precompute gamma matrix G[A,B] and gamma'(R)/R for Coulomb force (H3)
         let n = self.n_atoms;
@@ -558,6 +566,9 @@ impl DftbCpu {
     /// Uses precomputed gamma matrix and H0' — no distance/sqrt/exp in the loop.
     /// All workspace is preallocated — zero allocations per iteration.
     pub fn solve_scc(&mut self, max_iter: usize, tol: f64) -> Result<()> {
+        if self.h0_prime.nrows() != self.n_orbs {
+            return Err(DftbError::InvalidInput(format!("solve_scc: H0' is {0}x{0}, expected {1}: call update_geometry with matrices_only = false first", self.h0_prime.nrows(), self.n_orbs)));
+        }
         let verbose = std::env::var("RUST_DFTB_SCC_VERBOSE").is_ok();
         let timing = std::env::var("RUST_DFTB_TIMING").is_ok();
         let n = self.n_orbs;
@@ -1134,6 +1145,26 @@ impl DftbCpu {
         for mu in 0..self.n_orbs {
             self.q_out[self.orb_to_atom_lut[mu] as usize] += res.density.column(mu).dot(&self.s.column(mu));
         }
+        self.shadow_from_result(n, res, repulsive)
+    }
+
+    /// `eval_carried_charges` with a density matrix `d` and energy-weighted density `w` from elsewhere, after `hamiltonian_at(n)`.
+    /// For functionals whose density is not 2CCᵀ (localized orbitals).
+    pub fn eval_carried_density(
+        &mut self,
+        n: &[f64],
+        d: DMatrix<f64>,
+        w: DMatrix<f64>,
+        repulsive: &[Option<crate::methods::dftb::forces::RepulsiveSpline>],
+    ) -> Result<(f64, crate::methods::dftb::forces::Forces, Vec<f64>)> {
+        let mut res = self.build_result();
+        res.energy += (&d - &res.density).dot(&self.h0);
+        self.q_out.fill(0.0);
+        for mu in 0..self.n_orbs {
+            self.q_out[self.orb_to_atom_lut[mu] as usize] += d.column(mu).dot(&self.s.column(mu));
+        }
+        res.density = d;
+        res.edm = w;
         self.shadow_from_result(n, res, repulsive)
     }
 

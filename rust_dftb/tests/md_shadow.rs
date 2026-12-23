@@ -218,10 +218,21 @@ impl XlOrbitals {
 /// P = sum_v u_v u_v^T / (e_v - e_mid), cut to atom pairs closer than `rcut` (0 = no cut). e_mid = middle of the occupied band, so the
 /// error of a step contracts by rho = (W/2)/(gap + W/2), W = occupied band width. `nit` Chebyshev-weighted steps per MD step.
 /// `mask`: localized orbitals, coefficients farther than `rc` from the bond centre are zero (None = delocalized).
-struct OccStep { edge: [f64; 3], p: DMatrix<f64>, rho: f64, fill: f64, mask: Option<DMatrix<f64>>, cfill: f64 }
+struct OccStep { dom: Vec<(Vec<usize>, DMatrix<f64>)>, edge: [f64; 3], p: DMatrix<f64>, rho: f64, fill: f64, mask: Option<DMatrix<f64>>, cfill: f64 }
 /// Occupied space in localized orbitals: one trial orbital per bond (sp3 hybrids pointing at each other), projected and symmetrically
 /// orthonormalized. Returns (orbitals, bond centres).
 fn bond_orbitals(s: &Sys) -> (DMatrix<f64>, Vec<[f64; 3]>) {
+    let (c, no) = (&s.cpu, s.cpu.n_occ);
+    let (b, cen) = bond_hybrids(s);
+    let occ = c.eigenvectors.columns(0, no);
+    let w = occ.transpose() * (&c.s * &b);
+    let e = nalgebra::SymmetricEigen::new(w.transpose() * &w);
+    assert!(e.eigenvalues.min() > 0.05, "bond orbitals do not span the occupied space: {:.3}", e.eigenvalues.min());
+    let m = &e.eigenvectors * DMatrix::from_diagonal(&e.eigenvalues.map(|x| 1.0 / x.sqrt())) * e.eigenvectors.transpose();
+    (occ * (w * m), cen)
+}
+/// The trial orbitals of `bond_orbitals`, before projection. Needs no eigenvectors.
+fn bond_hybrids(s: &Sys) -> (DMatrix<f64>, Vec<[f64; 3]>) {
     let (c, no) = (&s.cpu, s.cpu.n_occ);
     let na = s.crd.len();
     let first: Vec<usize> = (0..na).map(|a| c.orb_to_atom_lut.iter().position(|&x| x as usize == a).unwrap()).collect();
@@ -241,13 +252,7 @@ fn bond_orbitals(s: &Sys) -> (DMatrix<f64>, Vec<[f64; 3]>) {
         }
     } }
     assert_eq!(b.len(), no, "one orbital per bond expected");
-    let b = DMatrix::from_columns(&b);
-    let occ = c.eigenvectors.columns(0, no);
-    let w = occ.transpose() * (&c.s * &b);
-    let e = nalgebra::SymmetricEigen::new(w.transpose() * &w);
-    assert!(e.eigenvalues.min() > 0.05, "bond orbitals do not span the occupied space: {:.3}", e.eigenvalues.min());
-    let m = &e.eigenvectors * DMatrix::from_diagonal(&e.eigenvalues.map(|x| 1.0 / x.sqrt())) * e.eigenvectors.transpose();
-    (occ * (w * m), cen)
+    (DMatrix::from_columns(&b), cen)
 }
 impl OccStep {
     fn new(s: &Sys, rcut: f64) -> Self {
@@ -264,7 +269,7 @@ impl OccStep {
             let d = (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt();
             if rcut > 0.0 && d > rcut { p[(i, j)] = 0.0; } else { kept += 1; }
         } }
-        OccStep { edge: [mid, e[no], e[n - 1]], mask: None, cfill: 1.0, p, rho: 0.5 * (e[no - 1] - e[0]) / (e[no] - mid), fill: kept as f64 / (n * n) as f64 }
+        OccStep { dom: Vec::new(), edge: [mid, e[no], e[n - 1]], mask: None, cfill: 1.0, p, rho: 0.5 * (e[no - 1] - e[0]) / (e[no] - mid), fill: kept as f64 / (n * n) as f64 }
     }
     /// Cheap variant: only the first `exact` residuals contain the full multipliers L; later ones update the residual with diag(L) alone, i.e.
     /// T -= (H X - S X diag L), a column scaling instead of a dense product. Off-diagonal L then changes convergence, not the fixed point.
@@ -298,6 +303,35 @@ impl OccStep {
         let m = match frame { Some(b) => { let o = c.transpose() * b; m + (&o - o.transpose()) * t(0.5) } None => m };
         let lam = m.transpose() * a * &m;
         (&c * m, lam, first, f(off.amax()))
+    }
+    /// Localized orbitals: `nit` steps on E = 2 Tr[(2 - O)(CtHC - sg O)] + 2 sg N, O = CtSC (Kim, Mauri, Galli), with C zero outside the mask.
+    /// The minimum is well defined under the cut and needs no orthonormalization. `p` = P + C0C0t/(4(sg - e_mid)), sg = lowest virtual level:
+    /// the second term corrects the norm and overlap of the orbitals. Returns C and the largest first correction.
+    fn step_local(&self, p: &DMatrix<f64>, sg: f64, h: &DMatrix<f64>, sm: &DMatrix<f64>, g: &DMatrix<f64>, nit: usize, frame: Option<(&DMatrix<f64>, f64)>) -> (DMatrix<f64>, f64) {
+        let m = self.mask.as_ref().unwrap();
+        let one = DMatrix::<f64>::identity(g.ncols(), g.ncols());
+        let (mut c, mut first) = (g.clone(), 0.0);
+        for k in 0..nit {
+            let w = 1.0 / (1.0 - self.rho * (std::f64::consts::PI * (k as f64 + 0.5) / nit as f64).cos());
+            let (hc, sc) = (h * &c - sm * &c * sg, sm * &c);
+            let (a, o) = (c.transpose() * &hc, c.transpose() * &sc);
+            let t = hc * (&one * 2.0 - o) - sc * a;
+            let x = if self.dom.is_empty() { (p * t.component_mul(m)).component_mul(m) } else { // each orbital with the inverse of its own region
+                let mut x = DMatrix::zeros(t.nrows(), t.ncols());
+                for (k, (ix, pk)) in self.dom.iter().enumerate() { let y = pk * nalgebra::DVector::from_iterator(ix.len(), ix.iter().map(|&i| t[(i, k)])); for (y, &i) in y.iter().zip(ix) { x[(i, k)] = *y; } }
+                x
+            };
+            if k == 0 { first = x.amax(); }
+            c -= x * w;
+        }
+        if let Some((b, pull)) = frame { let o = c.transpose() * b; let y = &c * ((&o - o.transpose()) * (0.5 * pull)); c += y.component_mul(m); }
+        (c, first)
+    }
+    /// (D, W, energy beyond Tr DH) of that functional.
+    fn local_density(sg: f64, h: &DMatrix<f64>, sm: &DMatrix<f64>, c: &DMatrix<f64>) -> (DMatrix<f64>, DMatrix<f64>, f64) {
+        let r = DMatrix::<f64>::identity(c.ncols(), c.ncols()) - c.transpose() * (sm * c);
+        let a = c.transpose() * (h * c);
+        (c * (c + c * &r).transpose() * 2.0, c * (a + &r * (2.0 * sg)) * c.transpose() * 2.0, 2.0 * sg * r.norm_squared())
     }
     /// Returns S-orthonormal occupied orbitals and the residual norm (largest element of P G) of the first step.
     fn step<T: nalgebra::RealField + Copy>(&self, p: &DMatrix<T>, h: &DMatrix<T>, sm: &DMatrix<T>, g: &DMatrix<T>, nit: usize, frozen: bool) -> (DMatrix<T>, f64) {
@@ -344,6 +378,7 @@ fn run(file: &str, mode: &str, steps: usize, dt: f64, k0: Option<&DMatrix<f64>>)
     let mut turn: Option<DMatrix<f64>> = None;
     let mut turned = 0.0f64;
     let mut frame32: Option<DMatrix<f32>> = None;
+    let mut frame_loc = DMatrix::<f64>::zeros(0, 0);
     let mut xl = XlCharges::new(na, &q, k0.map(|k| k.transpose().as_slice().to_vec())).unwrap();
     let mut out = Traj { e: vec![], res: 0.0, df: 0.0, de: 0.0, crd: vec![], diag: 0, ms: 0.0, rot: 0.0, gemm: 0.0, dead: usize::MAX };
     for step in 0..steps {
@@ -432,6 +467,45 @@ fn run(file: &str, mode: &str, steps: usize, dt: f64, k0: Option<&DMatrix<f64>>)
                 let r = s.cpu.eval_carried_orbitals(&n, &h, &u, &s.rep).unwrap();
                 match xl.feed(|i| r.2[i]) { Ok(x) => out.res = out.res.max(x), Err(_) => { out.dead = step; break; } }
                 e = r.0; f = r.1.forces.clone(); q = r.2;
+            }
+            m if m.starts_with("loc") => { // "loc <steps> <range of P, A (0 = all)> <localization radius, A> <pull towards the start frame, 0..1>"
+                let p: Vec<f64> = m.split(' ').skip(1).filter(|&x| x != "norot").map(|x| x.parse().unwrap()).collect();
+                let no = s.cpu.n_occ;
+                if step == 0 {
+                    let mut o = OccStep::new(&s, 0.0);
+                    let sg = o.edge[1];
+                    let occ_c = s.cpu.eigenvectors.columns(0, no).into_owned();
+                    o.p += &occ_c * occ_c.transpose() / (4.0 * (sg - o.edge[0]));
+                    let at = s.cpu.orb_to_atom_lut.clone();
+                    let near = |i: usize, y: &[f64; 3], rc: f64| { let a = s.crd[at[i] as usize]; (0..3).map(|d| (a[d] - y[d]).powi(2)).sum::<f64>().sqrt() < rc };
+                    if p[1] > 0.0 { let pm = DMatrix::from_fn(at.len(), at.len(), |i, j| if near(i, &s.crd[at[j] as usize], p[1]) { o.p[(i, j)] } else { 0.0 }); o.p = pm; }
+                    let (mut c, cen) = bond_orbitals(&s);
+                    let mk = DMatrix::from_fn(c.nrows(), no, |i, k| if near(i, &cen[k], p[2]) { 1.0 } else { 0.0 });
+                    c.component_mul_assign(&mk);
+                    if p[1] == 0.0 { // Q = inverse of the full P, cut to the region of each orbital, then inverted there: M Q^-1 M is NOT the inverse of M Q M and overshoots
+                        let qm = o.p.clone().try_inverse().unwrap();
+                        o.dom = (0..no).map(|k| { let ix: Vec<usize> = (0..mk.nrows()).filter(|&i| mk[(i, k)] > 0.0).collect(); let m = DMatrix::from_fn(ix.len(), ix.len(), |a, b| qm[(ix[a], ix[b])]); let y = m.try_inverse().unwrap(); (ix, y) }).collect();
+                    }
+                    o.cfill = mk.mean(); o.mask = Some(mk);
+                    let h = s.cpu.hamiltonian_at(&q);
+                    let mut r = 0.0;
+                    for _ in 0..30 { (c, r) = o.step_local(&o.p, sg, &h, &s.cpu.s, &c, 4, None); }
+                    eprintln!("   [{file} {mode}] start: largest correction left {r:.1e}, 1 - CtSC up to {:.1e}, {:.0} % of C kept", (DMatrix::<f64>::identity(no, no) - c.transpose() * &s.cpu.s * &c).amax(), o.cfill * 100.0);
+                    frame_loc = &s.cpu.s * &c; xo = XlOrbitals::new(&c); occ = Some(o);
+                    out.gemm = occ.as_ref().unwrap().cfill;
+                }
+                let o = occ.as_ref().unwrap();
+                let sg = o.edge[1];
+                let n = xl.advance().to_vec();
+                let h = s.cpu.hamiltonian_at(&n);
+                let (c, r) = o.step_local(&o.p, sg, &h, &s.cpu.s, &xo.advance(), p[0] as usize, if p[3] > 0.0 { Some((&frame_loc, p[3])) } else { None });
+                if !(r < 1.0) { out.dead = step; break; }
+                if step > 5 { out.rot = out.rot.max(r); }
+                let (d, w, de) = OccStep::local_density(sg, &h, &s.cpu.s, &c);
+                xo.last = c;
+                let r = s.cpu.eval_carried_density(&n, d, w, &s.rep).unwrap();
+                match xl.feed(|i| r.2[i]) { Ok(x) => out.res = out.res.max(x), Err(_) => { out.dead = step; break; } }
+                e = r.0 + de; f = r.1.forces.clone(); q = r.2;
             }
             m if m.starts_with("xl64") || m.starts_with("xl32") => { // "xl32 <inner> <eta mHa> <refresh period> <short 0|1> [<products-only refresh, eta mHa> [<orthogonalization passes>]]"
                 let p: Vec<f64> = m.split(' ').skip(1).map(|x| x.parse().unwrap()).collect();
@@ -953,19 +1027,30 @@ fn gpu_solid(file: &str, inner: usize, rp: f64, md: usize, check: bool, matrix_k
     use rust_dftb::methods::sparse::{gpu_sparse::{SparseBsr4Config, SparseBsr4Gpu}, shadow_solid::{ShadowSolid, ShadowSolidConfig}};
     let mut s = load(file);
     let (na, q0) = (s.crd.len(), s.cpu.q0.clone());
+    let from_bonds = std::env::var_os("FROM_BONDS").is_some(); // start without diagonalization
+    s.cpu.matrices_only = from_bonds && !check;
+    let t = std::time::Instant::now();
     s.cpu.update_geometry(&s.crd).unwrap();
     s.cpu.set_charges(&q0);
-    let t = std::time::Instant::now();
-    s.cpu.solve_scc(1, f64::INFINITY).unwrap();
+    if !from_bonds || check { s.cpu.solve_scc(1, f64::INFINITY).unwrap(); }
     let ms_diag = t.elapsed().as_secs_f64() * 1e3;
     let mut names: Vec<String> = Vec::new();
     for x in &s.sp { if !names.contains(x) { names.push(x.clone()); } }
-    let mut g = ShadowSolid::new(SparseBsr4Gpu::new(SparseBsr4Config::default()).unwrap(), &s.cpu, &s.rep, &names, ShadowSolidConfig { n_inner: inner, n_exact: std::env::var("EXACT").map_or(2, |x| x.parse().unwrap()), r_precond: rp, skin: 0.5 }).unwrap();
+    let cfg = ShadowSolidConfig { n_inner: inner, n_exact: std::env::var("EXACT").map_or(2, |x| x.parse().unwrap()), r_precond: rp, skin: 0.5 };
+    let gpu = SparseBsr4Gpu::new(SparseBsr4Config::default()).unwrap();
     let mut x = s.crd.clone();
     let t = std::time::Instant::now();
-    let (r, n, it) = g.settle(&x, &q0, 1e-5, 60).unwrap();
+    let (mut g, r, n, it) = if from_bonds {
+        let b = bond_hybrids(&s).0;
+        ShadowSolid::from_guess(gpu, &mut s.cpu, &s.rep, &names, cfg, &b, &q0, 6.0, 1e-5).unwrap()
+    } else {
+        let mut g = ShadowSolid::new(gpu, &s.cpu, &s.rep, &names, cfg).unwrap();
+        let (r, n, it) = g.settle(&x, &q0, 1e-5, 60).unwrap();
+        (g, r, n, it)
+    };
+    eprintln!("[solid {file}] energy at the start {:.6} Ha, largest off-diagonal multiplier {:.1e} Ha", r.energy, g.off_diagonal().unwrap());
     let (nb, full) = g.fill();
-    eprintln!("[solid {file}] {na} atoms, {} orbitals, H {:.0} % of blocks | settled in {it} steps, {:.0} ms, residual {:.1e} | diagonalization on one core {ms_diag:.0} ms", s.cpu.n_orbs, 100.0 * nb as f64 / full as f64, t.elapsed().as_secs_f64() * 1e3, r.residual);
+    eprintln!("[solid {file}] {na} atoms, {} orbitals, H {:.0} % of blocks | settled in {it} steps, {:.0} ms, residual {:.1e} | before that, on one core: {ms_diag:.0} ms for the matrices and, unless FROM_BONDS, the diagonalization", s.cpu.n_orbs, 100.0 * nb as f64 / full as f64, t.elapsed().as_secs_f64() * 1e3, r.residual);
     if check { // displaced atoms and unconverged charges: all shadow terms are nonzero
         let v = velocities(&s.mass, 300.0, 1);
         for (x, v) in x.iter_mut().zip(&v) { for c in 0..3 { x[c] += 0.5 * v[c]; } }
@@ -1129,3 +1214,213 @@ fn precond_spectrum() {
 #[test]
 #[ignore = "uses the GPU for ~40 s"]
 fn gpu_solid_849_long() { gpu_solid("Si:14.0", 3, 4.0, 450, false, true); }
+
+/// Localized orbitals again, now with a functional that is variational under the cut, with and without the frame. "products" = fraction of C kept.
+#[test]
+#[ignore = "exploration, CPU, below a minute"]
+fn md_localized_si() { let a = "Si:6.2"; table(&[(a, "loc 4 0 99 0 norot", 300, 0.5), (a, "loc 4 0 8 0 norot", 300, 0.5), (a, "loc 4 0 8 1 norot", 300, 0.5), (a, "loc 4 0 6 1 norot", 300, 0.5), (a, "loc 4 4 6 1 norot", 300, 0.5), (a, "loc 4 0 5 1 norot", 300, 0.5)]); }
+#[test]
+#[ignore = "exploration, CPU, below a minute"]
+fn md_localized_c() { let a = "C:4.1"; table(&[(a, "loc 4 0 99 0 norot", 300, 0.5), (a, "loc 4 0 5 0 norot", 300, 0.5), (a, "loc 4 0 5 1 norot", 300, 0.5), (a, "loc 4 0 4 1 norot", 300, 0.5), (a, "loc 4 2.6 4 1 norot", 300, 0.5), (a, "loc 4 0 3 1 norot", 300, 0.5)]); }
+
+#[test]
+#[ignore = "exploration, CPU, about a minute"]
+fn md_localized_pull_si() { let a = "Si:6.2"; table(&[(a, "loc 4 0 8 0.1 norot", 800, 0.5), (a, "loc 4 0 8 0.3 norot", 800, 0.5), (a, "loc 4 0 6 0.1 norot", 800, 0.5)]); }
+#[test]
+#[ignore = "exploration, CPU, about a minute"]
+fn md_localized_pull_c() { let a = "C:4.1"; table(&[(a, "loc 4 0 5 0.1 norot", 800, 0.5), (a, "loc 4 0 5 0.3 norot", 800, 0.5), (a, "loc 4 0 4 0.1 norot", 800, 0.5)]); }
+/// The size check: smaller gap, regions that are a real fraction of the crystal.
+#[test]
+#[ignore = "exploration, CPU, below a minute"]
+fn md_localized_279() { table(&[("Si:9.5", "loc 4 0 8 0.1 norot", 30, 0.5)]); }
+
+/// Start of a crystal without any diagonalization of the whole matrix. Orbitals: bond hybrids, orthonormalized. Preconditioner: row block of atom i
+/// from the inverse of H - e_mid S + SHIFT S D S (occupied levels pushed far up) restricted to atoms within `region` of i, D from the current orbitals.
+/// `rounds` = orbital steps after each rebuild of P; the charges follow by Broyden mixing from the second round on.
+fn start_without_diagonalization(file: &str, region: f64, rp: f64, rounds: &[usize]) {
+    const SHIFT: f64 = 5.0;
+    use rust_dftb::qmqm::mixer::Mixer;
+    let mut s = load(file);
+    let (na, no, q0) = (s.crd.len(), s.cpu.n_occ, s.cpu.q0.clone());
+    s.cpu.use_broyden(0.2);
+    s.cpu.update_geometry(&s.crd).unwrap();
+    let h0 = s.cpu.hamiltonian_at(&q0);
+    let sm = s.cpu.s.clone();
+    let n = h0.nrows();
+    let at: Vec<usize> = s.cpu.orb_to_atom_lut.iter().map(|&a| a as usize).collect();
+    let dist = |a: usize, b: usize| (0..3).map(|d| (s.crd[a][d] - s.crd[b][d]).powi(2)).sum::<f64>().sqrt();
+    let near: Vec<Vec<usize>> = (0..na).map(|a| (0..n).filter(|&i| dist(a, at[i]) < region).collect()).collect();
+    let (b, _) = bond_hybrids(&s);
+    let ortho = |b: DMatrix<f64>| { let e = nalgebra::SymmetricEigen::new(b.transpose() * (&sm * &b)); let w = &e.eigenvectors * DMatrix::from_diagonal(&e.eigenvalues.map(|x| { assert!(x > 1e-3, "bond hybrids are linearly dependent: {x}"); 1.0 / x.sqrt() })) * e.eigenvectors.transpose(); b * w };
+    let mut c = ortho(b);
+    let (mut q, mut h, mut total) = (q0.clone(), h0, 0);
+    let mut mix = rust_dftb::qmqm::mixer::BroydenMixer::new(na, 0.25);
+    for (round, &steps) in rounds.iter().enumerate() {
+        let a = nalgebra::SymmetricEigen::new(c.transpose() * (&h * &c)).eigenvalues; // only its two ends are used
+        let mid = 0.5 * (a.min() + a.max());
+        let sc = &sm * &c;
+        let x = &h - &sm * mid + &sc * sc.transpose() * SHIFT;
+        let t = std::time::Instant::now();
+        let mut p = DMatrix::<f64>::zeros(n, n);
+        for ia in 0..na {
+            let ix = &near[ia];
+            let m = DMatrix::from_fn(ix.len(), ix.len(), |i, j| x[(ix[i], ix[j])]);
+            let ch = m.cholesky().unwrap_or_else(|| panic!("region of atom {ia} is not positive definite in round {round}: the orbitals are too far from the occupied space"));
+            for (k, &i) in ix.iter().enumerate().filter(|(_, &i)| at[i] == ia) {
+                let mut e = nalgebra::DVector::zeros(ix.len()); e[k] = 1.0;
+                ch.solve_mut(&mut e);
+                for (l, &j) in ix.iter().enumerate() { if dist(ia, at[j]) < rp { p[(i, j)] = e[l]; } }
+            }
+        }
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        p = (&p + p.transpose()) * 0.5;
+        let mut y = nalgebra::DVector::from_fn(n, |i, _| ((i * 7919 % 101) as f64 - 50.0) / 50.0); // power iteration: largest eigenvalue of P S = 1/(e_c - e_mid)
+        let mut top = 0.0;
+        for _ in 0..40 { y = &p * (&sm * &y); top = y.norm(); y /= top; }
+        let o = OccStep { dom: Vec::new(), edge: [mid, mid + 1.0 / top, mid + 1e3], mask: None, cfill: 1.0, p, rho: 0.0, fill: 1.0 };
+        eprintln!("[start {file}] round {round}: P from {na} regions of {:.0} orbitals (mean), {ms:.0} ms on one core; e_c estimate {:.4}", near.iter().map(|x| x.len()).sum::<usize>() as f64 / na as f64, mid + 1.0 / top);
+        for k in 0..steps {
+            let (cn, _, r, _) = o.step_diag::<f64>(&o.p, &h, &sm, &c, 3, 3, None, false, None);
+            c = cn; total += 1;
+            let d = &c * c.transpose() * 2.0;
+            let mut out = vec![0.0; na];
+            for i in 0..n { out[at[i]] += d.column(i).dot(&sm.column(i)); }
+            let dq: Vec<f64> = out.iter().zip(&q).map(|(a, b)| a - b).collect();
+            let rq = rms(&out, &q);
+            eprintln!("   step {total}: residual {r:.1e}, rms(q-n) {rq:.1e}");
+            assert!(r.is_finite() && r < 1e3, "the start diverges");
+            if rq < 1e-5 && r < 1e-4 && round + 1 == rounds.len() { break; }
+            if round > 0 || k + 1 == steps { mix.mix(&mut q, &out, &dq); h = s.cpu.hamiltonian_at(&q); }
+        }
+    }
+    let t = std::time::Instant::now(); // compare with the diagonalization at the same charges
+    s.cpu.set_charges(&q); s.cpu.solve_scc(1, f64::INFINITY).unwrap();
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    let e: f64 = 2.0 * (0..no).map(|k| s.cpu.eigenvalues[k]).sum::<f64>();
+    let band = 2.0 * (c.transpose() * (&h * &c)).trace();
+    eprintln!("[start {file}] {total} steps, band energy {:+.1e} meV/atom against diagonalization ({ms:.0} ms), exact e_c {:.4}, gap {:.4}", (band - e) / na as f64 * MEV, s.cpu.eigenvalues[no], s.cpu.eigenvalues[no] - s.cpu.eigenvalues[no - 1]);
+    assert!((band - e).abs() / na as f64 * MEV < 0.01, "the start did not reach the ground state");
+}
+#[test]
+#[ignore = "exploration, CPU, seconds"]
+fn start_si71() { start_without_diagonalization("Si:6.2", 6.0, 4.0, &[3, 3, 20]); }
+#[test]
+#[ignore = "exploration, CPU, seconds"]
+fn start_c71() { start_without_diagonalization("C:4.1", 4.0, 2.6, &[3, 3, 20]); }
+#[test]
+#[ignore = "exploration, CPU, below a minute"]
+fn start_si279() { start_without_diagonalization("Si:9.5", 6.0, 4.0, &[3, 3, 20]); }
+
+const TIP3P_OO: (&str, &str, f64, f64) = ("O", "O", 2.424e-4, 3.1506);
+
+/// Two waters on the GPU against the f64 pair at the same carried charges, away from self-consistency.
+#[test]
+#[ignore = "uses the GPU for a second"]
+fn gpu_coupled_pair() {
+    let mut p = Pair::new();
+    let n: Vec<f64> = p.scc().iter().enumerate().map(|(i, q)| q + 0.01 * (i as f64 - 2.5)).collect();
+    let (e, f, q) = p.eval(&n);
+    let x: Vec<[f64; 3]> = p.s.iter().flat_map(|s| s.crd.clone()).collect();
+    let mut g = GpuDftb::new(load_sk_for_species(&p.s[0].dir, &p.s[0].sp).unwrap(), &p.s[0].dir, p.s[0].sp.clone(), x.clone(), 2).unwrap();
+    g.set_smearing(0.0);
+    g.set_charges(&n.iter().map(|&a| a as f32).collect::<Vec<_>>()).unwrap();
+    g.eval(true).unwrap();
+    g.shadow_start().unwrap();
+    g.couple_replicas(&[TIP3P_OO]).unwrap();
+    let nf: Vec<f32> = n.iter().map(|&a| a as f32).collect();
+    for _ in 0..30 { g.shadow_step(&x, &nf).unwrap(); }
+    let (eg, fg, qg) = g.shadow_step(&x, &nf).unwrap();
+    let df = f.iter().flatten().zip(&fg).fold(0.0f64, |a, (x, y)| a.max((x - *y as f64).abs()));
+    let dq = q.iter().zip(&qg).fold(0.0f64, |a, (x, y)| a.max((x - *y as f64).abs()));
+    let de = eg.iter().sum::<f64>() - e;
+    eprintln!("[2 waters, GPU against f64] dE {:.1e} meV, max dF {df:.1e} Ha/A, max dq {dq:.1e}", de * MEV);
+    assert!(de.abs() * MEV < 0.5 && df < 5e-5 && dq < 2e-5, "coupled GPU step differs from f64");
+}
+
+/// Droplet of `m`^3 waters, each its own quantum system in the field of all others: no SCC, no diagonalization during MD.
+fn gpu_droplet(m: usize, steps: usize) {
+    let mut s = load("H2O.xyz");
+    s.crd = vec![[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]];
+    let (batch, dt) = (m * m * m, 0.5);
+    let rnd = velocities(&vec![1.0; batch], 300.0, 7); // random directions
+    let rnd2 = velocities(&vec![1.0; batch], 300.0, 8);
+    let mut x = Vec::new();
+    for b in 0..batch {
+        let u = nalgebra::Vector3::from(rnd[b]).normalize(); let w = nalgebra::Vector3::from(rnd2[b]); let w = (w - u * u.dot(&w)).normalize(); let t = u.cross(&w);
+        let o = [b / (m * m), b / m % m, b % m];
+        for c in &s.crd { let y = u * c[0] + w * c[1] + t * c[2]; x.push(std::array::from_fn(|k| 3.3 * o[k] as f64 + y[k])); }
+    }
+    s.cpu.use_broyden(0.2); s.cpu.update_geometry(&s.crd).unwrap();
+    let q0 = s.cpu.q0.clone();
+    let q = full_scc(&mut s, &q0).2;
+    let k = kernel(&mut s, &q).transpose().as_slice().to_vec();
+    let mut g = GpuDftb::new(load_sk_for_species(&s.dir, &s.sp).unwrap(), &s.dir, s.sp.clone(), x.clone(), batch).unwrap();
+    g.set_smearing(0.0);
+    let mut n: Vec<f64> = (0..batch).flat_map(|_| q.clone()).collect();
+    let f32s = |n: &[f64]| n.iter().map(|&a| a as f32).collect::<Vec<_>>();
+    g.set_charges(&f32s(&n)).unwrap();
+    g.eval(true).unwrap();
+    g.shadow_start().unwrap();
+    g.couple_replicas(&[TIP3P_OO]).unwrap();
+    let mut r = g.shadow_step(&x, &f32s(&n)).unwrap();
+    let mut res = f64::INFINITY;
+    for _ in 0..80 { for (n, q) in n.iter_mut().zip(&r.2) { *n += 0.3 * (*q as f64 - *n); } r = g.shadow_step(&x, &f32s(&n)).unwrap(); res = rms(&r.2.iter().map(|&a| a as f64).collect::<Vec<_>>(), &n); }
+    eprintln!("[{batch} waters] coupled charges settled to rms(q-n) {res:.1e}; O charge {:.3} alone, {:.3} on average in the droplet", q[0], n.iter().step_by(3).sum::<f64>() / batch as f64);
+    let mass: Vec<f64> = (0..batch).flat_map(|_| s.mass.clone()).collect();
+    let mut v = velocities(&mass, 150.0, 1);
+    let mut xl = XlCharges::new(3, &n, Some(k)).unwrap();
+    let (mut et, mut rq, mut ms) = (vec![], 0.0f64, 0.0);
+    g.prof_reset();
+    for _ in 0..steps {
+        for i in 0..3 * batch { for c in 0..3 { v[i][c] += 0.5 * dt * ACC * r.1[3 * i + c] as f64 / mass[i]; x[i][c] += dt * v[i][c]; } }
+        let t = std::time::Instant::now();
+        let n = f32s(xl.advance());
+        r = g.shadow_step(&x, &n).unwrap();
+        rq = rq.max(xl.feed(|i| r.2[i] as f64).unwrap());
+        ms += t.elapsed().as_secs_f64() * 1e3;
+        for i in 0..3 * batch { for c in 0..3 { v[i][c] += 0.5 * dt * ACC * r.1[3 * i + c] as f64 / mass[i]; } }
+        et.push(r.0.iter().sum::<f64>() + kinetic(&v, &mass));
+    }
+    g.prof_report("droplet");
+    let na = 3.0 * batch as f64;
+    let w = steps / 4; let mean = |a: &[f64]| a.iter().sum::<f64>() / a.len() as f64;
+    let drift = (mean(&et[steps - w..]) - mean(&et[..w])) / na * MEV / ((steps - w) as f64 * dt * 1e-3);
+    eprintln!("[{batch} waters] {} fs: {:.2} ms/step = {:.2} us per molecule | drift {drift:+.3} meV/atom/ps, max rms(q-n) {rq:.1e}, final T {:.0} K", steps as f64 * dt, ms / steps as f64, ms / steps as f64 * 1e3 / batch as f64, 2.0 * kinetic(&v, &mass) / (3.0 * na) * 315775.0);
+}
+#[test]
+#[ignore = "uses the GPU for seconds"]
+fn gpu_droplet_512() { gpu_droplet(8, 400); }
+/// 1 ps: the first ~50 fs carry a start transient that spoils the drift of short runs.
+#[test]
+#[ignore = "uses the GPU for seconds"]
+fn gpu_droplet_512_long() { gpu_droplet(8, 2000); }
+/// Direct sum over all atom pairs on one CPU core, for the time of the coupling alone (f32, plain 1/r, vectorized by the compiler).
+#[test]
+#[ignore = "CPU, a second"]
+fn cpu_pair_time() {
+    let n = 12288usize;
+    let x: Vec<f32> = (0..4 * n).map(|i| ((i * 7919) % 10007) as f32 * 0.01).collect();
+    let (px, py, pz, w): (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) = ((0..n).map(|i| x[4 * i]).collect(), (0..n).map(|i| x[4 * i + 1]).collect(), (0..n).map(|i| x[4 * i + 2]).collect(), (0..n).map(|i| x[4 * i + 3]).collect());
+    let t = std::time::Instant::now();
+    let mut tot = 0.0f32;
+    for i in 0..n / 4 {
+        let mut s = [0.0f32; 16];
+        for j0 in (0..n).step_by(16) { for k in 0..16 { let j = j0 + k; let r2 = (px[i] - px[j]).powi(2) + (py[i] - py[j]).powi(2) + (pz[i] - pz[j]).powi(2) + 1.0; s[k] += w[j] / r2.sqrt(); } }
+        tot += s.iter().sum::<f32>();
+    }
+    let ms = t.elapsed().as_secs_f64() * 4e3;
+    eprintln!("[water pairs, one core, f32] potential of {n} atoms by direct sum: {ms:.0} ms ({tot:.1e})");
+}
+/// The other way round, for the time: all waters one after another on one CPU core, without the coupling.
+#[test]
+#[ignore = "CPU, a second"]
+fn cpu_water_time() {
+    let mut p = Pair::new();
+    let n = p.scc();
+    let t = std::time::Instant::now();
+    for _ in 0..2000 { for (k, s) in p.s.iter_mut().enumerate() { let c = s.crd.clone(); s.cpu.update_geometry(&c).unwrap(); s.cpu.eval_carried_charges(&n[3 * k..3 * k + 3], &s.rep).unwrap(); } }
+    eprintln!("[water, one core, f64] {:.1} us per molecule: geometry, one diagonalization, forces", t.elapsed().as_secs_f64() * 1e6 / 4000.0);
+}
+#[test]
+#[ignore = "uses the GPU for seconds"]
+fn gpu_droplet_4096() { gpu_droplet(16, 60); }
