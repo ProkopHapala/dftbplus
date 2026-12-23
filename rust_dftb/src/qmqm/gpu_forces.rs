@@ -388,6 +388,8 @@ impl GpuForceDriver {
             .arg(gspl.r_max as f32)
             .arg(&buf_forces)
             .arg(&buf_park)
+            .arg(&buf_dq) // q_out = q_in: self-consistent charges
+            .arg(&buf_dq)
             .build()
             .map_err(map_ocl_err)?;
         unsafe {

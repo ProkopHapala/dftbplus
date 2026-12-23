@@ -58,7 +58,15 @@ overcome, and open issues. Chronological order.
   smeared metals, Dekker-df64 reductions (2.4× faster than native f64 on
   consumer GPUs). Verified parity: full-SCC spectra 0.009–0.19 cm⁻¹ RMS vs
   dense f64 FD (incl. quasi-metallic graphene ribbon); 279-atom Si-NC all
-  837 columns in ~6 s (~7 ms/col) vs ~82 min 1-thread dense CPU. Skepticism
-  audit §5: dense OMM orbital ceiling ~1,000–1,500 atoms, dense χ/Hessian
-  storage + host eigensolve wall, no spatial response localization yet,
-  speedups measured vs 1-thread CPU baseline.
+  837 columns in ~6 s (~7 ms/col). Skepticism audit §5: dense OMM orbital
+  ceiling ~1,000–1,500 atoms, dense χ/Hessian storage + host eigensolve wall,
+  no spatial response localization yet. **Corrected 2026-12-22:** the original
+  speedup factors compared analytic GPU with finite-difference CPU Hessians.
+- **2026-12-22_sparse_gpu_review_and_plan.md** — **review of the above, dense
+  analytic f64 Hessian, plan**: why SCC and SK splines do not prevent an
+  analytic Hessian; like-for-like timings (dense wins below ~500 atoms);
+  measured limits of deflation, row masking, better contours; correctness gaps
+  closed (unconverged = error, Si electron count, smeared path); ordered plan.
+- **2026-12-23_shadow_md_carried_orbitals_gpu.md** — **GPU MD step without eigensolver and SCC**: charges and orbitals
+  propagated in time, ~5 matrix products in one launch. GC 43 us per molecule on a GTX 1650 (Jacobi 297 us, one CPU core
+  ~1500 us). Ideas for further speedup and for ~1000-atom nanocrystals.

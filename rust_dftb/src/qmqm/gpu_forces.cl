@@ -995,7 +995,9 @@ __kernel void force_gamma_deriv_batched(
     const float gamma_dr,
     const float gamma_rmax,
     __global float* forces,           // [batch*n_atoms*3] Hartree/Å
-    __global const int* park          // W6b: 0 → parked replica skips force work
+    __global const int* park,         // W6b: 0 → parked replica skips force work
+    __global const float* q_out,      // [batch*n_atoms] Mulliken charges of the density
+    __global const float* q_in        // [batch*n_atoms] charges H was built from (delta_q = q_in − q0)
 ) {
     const int sid = get_group_id(0);
     const int lid = get_local_id(0);
@@ -1004,6 +1006,8 @@ __kernel void force_gamma_deriv_batched(
 
     __global const float* crd = coords + (size_t)sid * n_atoms * 3;
     __global const int* spc = species_idx + (size_t)sid * n_atoms;
+    __global const float* qo = q_out + (size_t)sid * n_atoms;
+    __global const float* qi = q_in + (size_t)sid * n_atoms;
     __global const float* dq = delta_q + (size_t)sid * n_atoms;
     __global float* frc = forces + (size_t)sid * n_atoms * 3;
 
@@ -1037,7 +1041,10 @@ __kernel void force_gamma_deriv_batched(
                                        gamma_dr, gamma_rmax, si, sj, r_bohr).y;
         float dq_i = dq[i], dq_j = dq[j];
 
-        float coeff = -dq_i * dq_j * gprime / r_bohr * ANG2BOHR_F * ANG2BOHR_F;
+        // Derivative of the energy actually returned, E(R, q_in) = Tr(D H0) + (Δq_out − ½Δq_in)·γΔq_in, at fixed q_in.
+        // Δq_in,i·Δq_in,j alone is exact only when q_out = q_in.
+        const float qq = dq_i * dq_j + (qo[i] - qi[i]) * dq_j + (qo[j] - qi[j]) * dq_i;
+        float coeff = -qq * gprime / r_bohr * ANG2BOHR_F * ANG2BOHR_F;
         float fx = coeff * dx;
         float fy = coeff * dy;
         float fz = coeff * dz;

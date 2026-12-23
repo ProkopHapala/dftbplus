@@ -170,6 +170,8 @@ pub struct GpuDftb {
     /// eigensolve). Set by scc_mix loop exit / finalize; cleared by
     /// set_coords and any write to q_gpu.
     state_fresh: bool,
+    /// Carried orbitals of shadow MD (`shadow_start`), None outside it.
+    shadow: Option<crate::qmqm::gpu_shadow::ShadowOrbitals>,
 
     // Host scratch (per-geometry / per-force; never reallocated)
     scratch_ang: Vec<f32>,
@@ -405,6 +407,8 @@ impl GpuDftb {
             .arg(gamma_spl.r_max as f32)
             .arg(&buf_forces)
             .arg(&park) // W6b park gate
+            .arg(&buf_v_asm) // q_out, q_in: bound to the plan's charges at launch
+            .arg(&buf_v_asm)
             .build()
             .map_err(map_ocl_err)?;
         // D7: device-resident G build — one thread per (system, upper-tri atom pair).
@@ -803,6 +807,7 @@ impl GpuDftb {
             scc_ok: vec![true; batch],
             frozen: vec![false; n_atoms],
             state_fresh: false,
+            shadow: None,
             scratch_ang: coords_ang,
             scratch_bohr: coords_bohr.clone(),
             scratch_f: vec![0.0; 3 * batch * n_atoms],
@@ -1077,6 +1082,69 @@ impl GpuDftb {
         Ok(())
     }
 
+    /// Start shadow MD from the orbitals of the last `eval`: from now on `shadow_step` replaces set_coords + eval.
+    pub fn shadow_start(&mut self) -> Result<()> {
+        if !self.state_fresh || self.plan.kT > 0.0 {
+            return Err(DftbError::InvalidInput(format!("shadow_start: needs a finished eval() and integer occupation (state_fresh={}, kT={})", self.state_fresh, self.plan.kT)));
+        }
+        let (n, nn, na) = (self.n, self.n * self.n, self.n_atoms);
+        let (mut c, mut occ, mut s) = (vec![0f32; self.batch * nn], vec![0i32; self.batch * n], vec![0f32; self.batch * nn]);
+        self.rt.read_buffer(&self.plan.c, &mut c)?;
+        self.rt.read_buffer(&self.plan.occ_mask, &mut occ)?;
+        self.rt.read_buffer(&self.buf_s, &mut s)?;
+        let mut u = vec![0f32; self.batch * nn];
+        for b in 0..self.batch {
+            let m = &occ[b * n..(b + 1) * n];
+            let order: Vec<usize> = (0..n).filter(|&k| m[k] != 0).chain((0..n).filter(|&k| m[k] == 0)).collect();
+            let no = m.iter().filter(|&&x| x != 0).count();
+            if no != self.n_occ { return Err(DftbError::InvalidInput(format!("shadow_start: replica {b} has {no} occupied orbitals, expected {}", self.n_occ))); }
+            for i in 0..n { for (k, &o) in order.iter().enumerate() { u[b * nn + i * n + k] = c[b * nn + i * n + o]; } }
+            for k in 0..n {
+                let col = |i: usize| u[b * nn + i * n + k] as f64;
+                let nrm: f64 = (0..n).map(|i| (0..n).map(|j| col(i) * s[b * nn + i * n + j] as f64 * col(j)).sum::<f64>()).sum();
+                if (nrm - 1.0).abs() > 1e-2 { return Err(DftbError::InvalidInput(format!("shadow_start: replica {b} orbital {k} has S-norm {nrm}, expected 1"))); }
+            }
+        }
+        let mut oa = vec![0i32; n];
+        for a in 0..na { let o = self.atom_orb_off[a] as usize; for k in 0..self.atom_n_orb[a] as usize { oa[o + k] = a as i32; } }
+        self.shadow = Some(crate::qmqm::gpu_shadow::ShadowOrbitals::new(&mut self.rt, n, self.n_occ, &oa, self.batch, 2, &u, &self.plan.h_scc, &self.buf_s, &self.plan.d, &self.buf_edm, &self.plan.q_new)?);
+        Ok(())
+    }
+
+    /// One shadow MD evaluation at positions `x` and carried charges `n`: energy, forces, output charges.
+    /// No eigensolver, no basis repair, no SCC; every kernel is queued before the first read.
+    pub fn shadow_step(&mut self, x: &[[f64; 3]], n: &[f32]) -> Result<(Vec<f64>, Vec<f32>, Vec<f32>)> {
+        let mut sh = self.shadow.take().ok_or_else(|| DftbError::InvalidInput("shadow_step before shadow_start".into()))?;
+        if x.len() != self.batch * self.n_atoms { return Err(DftbError::InvalidInput(format!("shadow_step: {} positions for {}*{} atoms", x.len(), self.batch, self.n_atoms))); }
+        self.set_charges(n)?;
+        self.coords.copy_from_slice(x);
+        self.coords_on_device = false;
+        self.coords_dirty = false;
+        self.md_armed = false;
+        self.assemble()?;
+        self.plan.enq_hamiltonian(&mut self.rt)?;
+        self.rt.prof_tick("shadow.hamiltonian");
+        sh.enqueue()?;
+        self.rt.prof_tick("shadow.orbitals");
+        self.plan.enq_energy_tails()?;
+        self.rt.prof_tick("shadow.energy");
+        self.enqueue_pair_forces()?;
+        self.rt.read_buffer(&self.buf_forces, &mut self.scratch_f)?;
+        self.rt.prof_tick("shadow.forces");
+        let mut st = vec![0f32; 2 * self.batch];
+        self.rt.read_buffer(&sh.stat, &mut st)?;
+        self.rt.read_buffer(&self.plan.q_new, &mut self.scratch_qd)?;
+        let mut e = self.plan.read_energy_tails(&self.rt)?;
+        for (b, e) in e.iter_mut().enumerate() {
+            *e += st[2 * b] as f64;
+            if !e.is_finite() || !(st[2 * b + 1] < 0.3) {
+                return Err(DftbError::SccNotConverged(format!("shadow_step: replica {b} E={e} Ha, occupied-virtual rotation {} (limit 0.3): the carried orbitals lost the ground state", st[2 * b + 1])));
+            }
+        }
+        self.shadow = Some(sh);
+        Ok((e, self.scratch_f.clone(), self.scratch_qd.clone()))
+    }
+
     fn set_coords_inner(&mut self, coords: &[[f64; 3]], keep_k: bool) -> Result<()> {
         if coords.len() != self.batch * self.n_atoms {
             return Err(DftbError::InvalidInput(format!(
@@ -1097,11 +1165,13 @@ impl GpuDftb {
         self.scc_ok = vec![true; self.batch];
         self.sync_park()?;
         self.assemble()?;
+        self.rt.prof_tick("geom.assemble");
         if keep_k {
             self.plan.set_geometry_keep_k(&mut self.rt, &self.buf_s)?;
         } else {
             self.plan.set_geometry(&mut self.rt, &self.buf_s)?;
         }
+        self.rt.prof_tick("geom.basis");
         self.plan.reset_diis(&self.rt)?;
         self.state_fresh = false;
         Ok(())
@@ -1754,7 +1824,10 @@ impl GpuDftb {
         let energy = self.plan.energy_from_state(&mut self.rt)?;
         let (q_rms, q_max) = self.charge_residual()?;
         let forces = if want_forces {
-            Some(self.forces_from_state()?)
+            self.rt.prof_tick("eval.energy");
+            let f = self.forces_from_state()?;
+            self.rt.prof_tick("eval.forces");
+            Some(f)
         } else {
             None
         };
@@ -1814,6 +1887,11 @@ impl GpuDftb {
     /// Caller must have `finalize`d.
     fn enqueue_force_kernels(&mut self) -> Result<()> {
         self.plan.build_edm(&self.buf_edm, self.n_occ)?;
+        self.enqueue_pair_forces()
+    }
+
+    /// Forces from D, W = `buf_edm`, V and the charges already on the device.
+    fn enqueue_pair_forces(&mut self) -> Result<()> {
         self.buf_forces
             .cmd()
             .fill(0.0f32, None)
@@ -1851,6 +1929,8 @@ impl GpuDftb {
         self.k_gamma_f
             .set_arg(4u32, &self.plan.dq)
             .map_err(map_ocl_err)?;
+        self.k_gamma_f.set_arg(13u32, &self.plan.q_new).map_err(map_ocl_err)?;
+        self.k_gamma_f.set_arg(14u32, &self.plan.q_gpu).map_err(map_ocl_err)?;
         unsafe {
             self.k_gamma_f.enq().map_err(map_ocl_err)?;
         }

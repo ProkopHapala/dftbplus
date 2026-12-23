@@ -38,6 +38,8 @@ pub mod pbc_cell;
 pub mod gpu_cdft;
 pub use crate::core::charges;
 pub mod solver;
+pub mod gpu_shadow;
+pub mod xl_charges;
 
 pub use fragment::{Fragment, FragmentTemplate};
 pub use gamma::{gamma_full, GammaTable};
@@ -48,3 +50,4 @@ pub use gpu_scc_plan::GpuSccPlan;
 pub use mixer::{DiisMixer, Mixer, SimpleMixer};
 pub use neighbor::FragmentNeighborList;
 pub use solver::MultiSystemSolver;
+pub use xl_charges::XlCharges;

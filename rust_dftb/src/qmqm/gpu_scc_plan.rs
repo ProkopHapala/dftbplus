@@ -2704,6 +2704,34 @@ impl GpuSccPlan {
     /// D10/R18: one fused launch for Δq → V=γΔq → H_scc. Replaces the
     /// delta_q + gamma_matvec + h_scc_update sequence (3 launches, and the
     /// dq/v global round-trip between them). All args bound at construction.
+    /// Δq, V and H_scc at `q_gpu`, all replicas (shadow MD: no eigensolver follows).
+    pub fn enq_hamiltonian(&mut self, rt: &mut GpuRuntime) -> Result<()> {
+        self.restore_work_domain(rt)?;
+        self.activate_all(rt)?;
+        self.enq_dq_v_hscc()
+    }
+
+    /// Enqueue Δq·V, q0·V and the repulsive energy; `read_energy_tails` fetches them later, after the other kernels are queued.
+    pub fn enq_energy_tails(&mut self) -> Result<()> {
+        self.k_energy_reduce.set_arg(10u32, 0i32).map_err(map_ocl_err)?;
+        self.k_energy_reduce.set_arg(11u32, 0i32).map_err(map_ocl_err)?;
+        unsafe { self.k_energy_reduce.enq().map_err(map_ocl_err)?; }
+        if let Some(ref k) = self.k_rep_energy { unsafe { k.enq().map_err(map_ocl_err)?; } }
+        Ok(())
+    }
+
+    /// −½Δq·V − q0·V + E_rep per replica: everything of the energy except 2·Tr(CᵀHC).
+    pub fn read_energy_tails(&mut self, rt: &GpuRuntime) -> Result<Vec<f64>> {
+        rt.read_buffer(&self.e_scal, &mut self.e_scal_host)?;
+        let mut e: Vec<f64> = self.e_scal_host.chunks(4).map(|s| -0.5 * s[2] - s[3]).collect();
+        if let Some(ref b) = self.rep_e_rep {
+            let mut r = vec![0.0f32; self.batch];
+            rt.read_buffer(b, &mut r)?;
+            for (e, r) in e.iter_mut().zip(&r) { *e += *r as f64; }
+        }
+        Ok(e)
+    }
+
     fn enq_dq_v_hscc(&mut self) -> Result<()> {
         self.enq1(&self.k_dq_v_hscc, self.lg.fuse, "fused_dq_v_hscc_batched")?;
         // Dense_Multi_CDFT: λ_F·½S(w_μ+w_ν) constraint shift on top of the

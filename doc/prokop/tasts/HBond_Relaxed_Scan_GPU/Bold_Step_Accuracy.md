@@ -768,6 +768,84 @@ number of steps that were enqueued. With the Jacobian known, two
 diagonalizations are 1.8–4.2× a full SCC. Building the Jacobian by
 finite differences is slower than SCC on every molecule except formic.
 
+### Molecular dynamics: shadow works, bold does not — 2026-12-23
+
+`tests/md_shadow.rs`. NVE velocity Verlet, 300 K, dt 0.5 fs, same start and velocities, f64 CPU. "bold" is the
+two-commutator step followed by the diagonalization its forces need. **The bold throughput quoted above contains no
+forces**: every force error in this file was measured after an extra Jacobi at the bold charges.
+"shadow" propagates the charges by a Verlet equation (XL-BOMD, `qmqm/xl_charges.rs`), one diagonalization per step.
+
+| system | method | drift meV/atom/ps | max force error vs SCC |
+|---|---|---:|---:|
+| formic, 200 fs | SCC | −0.04 | – |
+| | bold + 1 diagonalization | **+54** | 15% |
+| | shadow, exact kernel | −0.03 | 0.34% |
+| GC, 75 fs | SCC | +0.04 | – |
+| | bold + 1 diagonalization | **+24** | 4.9% |
+| | shadow, exact kernel | +0.10 | 0.25% |
+
+- The kernel is the inverse charge Jacobian at the first geometry (2 N_atom diagonalizations, once per trajectory). A scalar 0.3 also works: GC drift +0.23, force error 1.0%.
+- Forces must differentiate the energy at carried charges: the pair Coulomb product is `Δq_iΔn_j + Δq_jΔn_i − Δn_iΔn_j`. The GPU used `Δn_iΔn_j`, a likely cause of the 7.8% finite-difference mismatch of formic above (that test was not repeated). Fixed in `force_gamma_deriv_batched`; unchanged at self-consistency.
+- GPU f32 (GTX 1650, forces included): formic batch 64, 100 fs: worst replica 0.5 meV/atom/ps, 1.9 ms/step, 5.4× a warm SCC step. GC batch 32, 30 fs: 0.9 meV/atom/ps, 10–11 ms/step, 2.2–2.5× SCC. These windows are short, so the drifts are upper estimates.
+- **Against the CPU running the same shadow step** (i5-12500H, one core: formic 0.17 ms, GC 1.5 ms): GTX 1650 is about 5.8× (formic) and 4.7× (GC) one core.
+- GC step, device time: Jacobi 39%, basis repair 26%, energy and density 16%, forces 6%, rest 13%.
+- **Coupled fragments:** two waters, each its own quantum system in the potential of the other's carried charges. One energy, no coupled SCC loop, one diagonalization per fragment. Forces match finite differences to 3e-8 Ha/Å; 500 fs drift +0.045 meV/atom/ps. Fragments have no Pauli repulsion of their own: the test adds TIP3P Lennard-Jones on O–O. CPU only; the GPU kernels for coupling do not exist yet.
+
+### Shadow MD without any diagonalization: ~10 matrix products per step — 2026-12-23
+
+Purpose: replace Jacobi (~5 % of the RTX 3090 peak, limited by the latency of 85 barrier-separated rounds per sweep) by
+the one primitive that runs at 10–22 % of peak at n = 86 and at 40 % and more for n > 1000.
+It works now because the shadow functional asks for the density of ONE fixed H per step. Earlier purification attempts
+failed on the SCC loop around it, which no longer exists.
+
+Method (`tests/md_shadow.rs::refine`, f64 CPU prototype): in the basis of the previous orbitals, A = UᵀHU, R = 1 − UᵀSU,
+`U <- U(1 + R/2 + X)`. X rotates occupied against virtual orbitals (Newton step, preconditioned by orbital energies, one
+inner correction); the error is squared by every pass. Two passes, then one orthogonality repair of the occupied block.
+Includes the overlap change, so the separate basis repair is not needed. Occupied orbitals need not be eigenvectors (W = ½DHD).
+
+| 0.5 fs, 300 K | products per step | drift formic | drift GC | force error formic / GC |
+|---|---:|---:|---:|---:|
+| exact diagonalization | – | −0.03 | +0.10 | 0.34 / 0.25 % |
+| 1 pass | 5.5 | −0.5 | +4.5 | 0.61 / 0.29 % |
+| **2 passes, 1 inner** | **9.7** | **−0.02** | **+0.31** | 0.34 / 0.25 % |
+| 3 passes, 1 inner | 14 | −0.03 | +0.25 | 0.34 / 0.25 % |
+
+Drift in meV/atom/ps; 200 fs (formic), 75 fs (GC). Fixed budget, no convergence test, hence no host synchronization.
+2 passes without the inner correction drift −5.7 on formic. Extrapolating the orbitals in time (2U−U_old) with one pass fails.
+GC energies still scatter by 1–3 meV against SCC (exact diagonalization: 0.02); not understood yet.
+
+Cost ESTIMATES, not measurements (2n³ flop per product, measured GEMM rates):
+- n = 86, RTX 3090 at 3.7 TFLOPS: ~3.4 µs per replica, against ~11 µs for one warm Jacobi plus basis repair and density build. Whole step maybe 3× faster.
+- Si279, N = 768, GTX 1650 at 650 GFLOPS: ~14 ms, against 130–190 ms per OMM step (MD and FIRE).
+
+Open: f32 stability; near-degenerate gaps (needs smearing or occasional diagonalization); GPU kernels.
+
+### GPU: shadow MD with carried orbitals, one launch, no eigensolver — 2026-12-23
+
+Supersedes the two-pass scheme above. Orbitals are carried by the same dissipative Verlet equation as the charges, so the
+guess is good to second order in dt and ONE pass is enough (~5 products + D and W). Files: `qmqm/gpu_shadow.{cl,rs}`,
+`GpuDftb::{shadow_start, shadow_step}`, f64/f32 reference `tests/md_shadow.rs::refine_once`.
+Rules found by trial: do not rotate orbitals inside the occupied or virtual block during the dynamics (diverges within 5-50 steps);
+use 2 inner corrections; the frame ages, so diagonalize the two blocks every ~25-50 steps and rotate the whole history with
+the same matrix (CPU prototype only, NOT yet on the GPU).
+
+CPU f32 prototype, GC 75 fs: drift +0.02 meV/atom/ps (diagonalization +0.10), energy error 0.04 meV. The 1-3 meV scatter of
+the two-pass scheme is gone; its likely cause was the rotation inside blocks.
+
+GTX 1650, f32, whole step (assembly, H, orbitals, D, W, charges, energy, forces, host transfer), 300 K, dt 0.5 fs:
+
+| | GC, batch 128 | formic, batch 512 |
+|---|---:|---:|
+| carried orbitals | **43 us per molecule** | **4.6 us** |
+| same step with Jacobi | 297 us | 20.6 us |
+| warm SCC (GC stopped at 40 iterations) | 731 us | 128 us |
+| one CPU core, same shadow method, f64 | ~1500 us | ~170 us |
+| worst-replica drift, carried / Jacobi, meV/atom/ps | 1.5 / 1.4 (30 fs) | 2.0 / 1.1 (100 fs) |
+
+GC device time: orbitals 57 %, assembly + H 26 %, forces 16 %. The orbital kernel alone: 28-32 us at batch 256, ~0.3 TFLOPS,
+~10 % of the card's peak. Density, W, charges and band energy agree with f64 to 1e-6.
+RTX 3090: NOT measured. Peak is 12x and memory bandwidth ~7x that of this card.
+
 ## What to try, in that order
 
 Review of the proposals in

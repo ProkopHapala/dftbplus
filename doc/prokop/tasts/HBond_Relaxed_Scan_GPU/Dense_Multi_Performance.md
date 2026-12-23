@@ -173,6 +173,9 @@ One extra pass at the new charges is worth it on formic and on the
 larger move. It does not bring GC's 0.02 Å force under 1%. More
 damped passes are not that lever.
 
+**These bold rates contain no forces, and bold MD heats up (24–54 meV/atom/ps). For dynamics use the shadow step:
+[`Bold_Step_Accuracy.md`](Bold_Step_Accuracy.md), "Molecular dynamics", 2026-12-23.**
+
 Throughput of both, same 0.02 Å protocol as the Jacobi curves
 (`throughput_{formic,GC,diazaphen,DTH}.png`, purple). Saturated
 systems/s, bold versus the Jacobi-warm row already on those figures

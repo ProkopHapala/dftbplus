@@ -78,7 +78,8 @@ QM/QM fragment solver with OpenCL GPU offload. Python utilities (`pyBall/`,
   (`dsyevd` in `fragment.rs`). Required since `lapack` crate only provides FFI
   declarations, not the library itself.
 - `src/core/` — method-agnostic primitives: `error.rs`, `neighbor.rs`,
-  `charges.rs`.
+  `charges.rs`, `eigh.rs` (dsyevd), `blas.rs` (dgemm/dsyrk FFI),
+  `symmetry.rs` (point group of a cluster, expansion of response columns).
 - `src/geometry/` — nanostructure builder (graphene flakes/sheets/zigzag/armchair,
   PAHs, edge passivation with VSEPR sp² geometry, `build_diamond_sphere` —
   H-passivated diamond-cubic Si/C nanocrystal spheres with tetrahedral
@@ -86,6 +87,8 @@ QM/QM fragment solver with OpenCL GPU offload. Python utilities (`pyBall/`,
 - `src/methods/` — Hamiltonian methods + `traits.rs` (`H0Builder`, `CoulombModel`).
   - `dftb/` — DFTB SK-tables: `sk_data.rs`, `interpolation.rs`, `rotation.rs`,
     `hamiltonian.rs`, `gamma.rs`, `forces.rs`, `spline_resample.rs`,
+    `hessian_dense.rs` (dense analytic SCC Hessian, f64; tests
+    `tests/hessian_analytic.rs`),
     `dftb_hamiltonian.cl` (OpenCL).
   - `xtb/` — xTB analytical: `basis.rs`, `hamiltonian.rs`, `integrals.rs`,
     `coulomb.rs`, `mulliken.rs`, `scf.rs`, `params_gfn2.rs`,
@@ -137,16 +140,18 @@ QM/QM fragment solver with OpenCL GPU offload. Python utilities (`pyBall/`,
     engine `OmmDftbEngine` — device-resident SCC/FIRE/NVE-MD with zero
     loop allocations, Dekker-df64/f32/f64 selectable reductions, dense
     `Norb×Nocc` orbitals (NOT O(N) — overlap GEMM ceiling ~1,000–1,500
-    atoms), XL-BOMD charge extrapolation, handoff to resolvent Hessian).
+    atoms), linear charge extrapolation, handoff to resolvent Hessian;
+    gapped systems only, non-convergence is an error).
     **NB: `OmmDftbEngine` is a parallel engine to `SparseDftb` (duplicates
     SK assembly/γ/forces/repulsive wiring) — consolidation is an open
     architectural decision.** End-to-end report (theory, unfiltered
     benchmarks, skepticism audit):
-    `doc/prokop/reports/2026-12-13_matrix_free_resolvent_omm_gpu.md`;
+    `doc/prokop/reports/2026-12-13_matrix_free_resolvent_omm_gpu.md`, review
+    and plan `doc/prokop/reports/2026-12-22_sparse_gpu_review_and_plan.md`;
     tests `tests/gpu_resolvent.rs`; CLI demo `scripts/omm_resolvent_demo.rhai`
-    (`build_diamond_sphere`, `omm_new/scc/relax_fire/md_nve/vibrations{,_smeared}`).
+    (`build_diamond_sphere`, `omm_new/scc/relax_fire/md_nve/vibrations{,_smeared,_dense}`).
 - `src/qmqm/` — multi-fragment QM/QM solver + GPU runtime: `fragment.rs`,
-  `solver.rs`, `mixer.rs`, `shifts.rs`, `gamma.rs`, `charges.rs`,
+  `solver.rs`, `mixer.rs`, `xl_charges.rs` (propagated charges for MD, `tests/md_shadow.rs`), `gpu_shadow.{cl,rs}` (MD step without eigensolver), `shifts.rs`, `gamma.rs`, `charges.rs`,
   `gpu_driver.rs`, `gpu_runtime.rs`, `gpu_matrix.rs`, `gpu_prep.rs`,
   `gpu_eigen.rs` + `gpu_eigen.cl`/`gpu_tiled_jacobi.cl`/`gpu_block_jacobi.cl`
   (batched Jacobi eigensolvers + `eigsolver_kind` dispatch —
