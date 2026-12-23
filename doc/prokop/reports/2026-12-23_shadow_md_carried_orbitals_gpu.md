@@ -110,6 +110,8 @@ Reproduce: `cargo test --release --test md_shadow gpu_large -- --ignored --nocap
 
 ## 7. Nanocrystals: full MD step with occupied orbitals only (`methods/sparse/shadow_solid.{rs,cl}`)
 
+*First version; timings, weights and the "Next" list are superseded by §8. The method and the sparsity table still hold.*
+
 **Method.** Neither route of §5 as written, but a mix: dense occupied orbitals, everything else sparse. The virtual space enters only through
 
     P = sum_v u_v u_v^T / (e_v - e_mid),   e_mid = middle of the occupied band,
@@ -168,3 +170,53 @@ is short-ranged; using a cut L only in inner steps 2-4 affects convergence, not 
 solving that is the way to linear scaling. (3) P without the CPU diagonalization, which dominates the start above ~1000 atoms.
 
 Reproduce: `cargo test --release --test md_shadow gpu_solid -- --ignored --nocapture --test-threads 1`.
+
+## 8. Nanocrystals, second round: fewer dense products
+
+GTX 1650, f32, whole MD step with forces, 300 K. Inner steps / full residuals: Si 3 / 2, diamond 2 / 2.
+
+| | §7 | now | run | drift, meV/atom/ps | force error at the end |
+|---|---:|---:|---|---:|---:|
+| Si279 | 7.5 ms | **5.7 ms** | 1 ps | +0.01 | 0.04 % |
+| C247 | 10 ms | **7.4 ms** | 1 ps | +0.00 | 0.06 % |
+| Si849 | 138 ms | **78 ms** (76-80) | 225 fs | -0.02 | not measured |
+| Si279, 1 fs step, H mass 4 | | 5.7 ms | 1 ps | -0.01 | 0.05 % |
+| C247, 1 fs step, H mass 4 | | 7.4 ms | 1 ps | -0.03 | 0.09 % |
+
+One step against f64, up to 849 atoms: energy 1.5e-3 meV/atom, forces 4e-6 Ha/A, charges 3e-6 e. One diagonalization of Si849 on one CPU core
+takes 11-14 s, i.e. at least 140 of these steps. Short runs (15-100 fs) show drifts up to 0.6 meV/atom/ps from the start transient; longer runs of
+the same systems do not.
+
+**What changed**
+1. *Residual updated instead of recomputed.* After C -= X: T -= H X - S X L. X is a small correction, so late steps may use diag(L), a column scaling.
+   The full L is needed in the first TWO residuals. Dense products with L: 4 -> 2.
+2. *Chebyshev weights per orbital*, from the spectrum of P(H - e_i S), instead of one interval for the whole band. The cut of P lowers the lower end
+   of the spectrum (Si279: 0.39 -> 0.28, test `precond_spectrum`); the weights include this (`LOWER`).
+3. *Products with R (small) use diag(A)*: two more dense kernels become elementwise.
+4. *Orbital frame tied to the start orbitals* every 100 steps. Rotations inside the occupied block cost no energy, so nothing damps them; they
+   accumulate and L stops being nearly diagonal.
+5. *12 x 12 register blocks, one product per launch*: one dense product at 849 atoms 10.8 -> 7.1 ms, ~1.2 TFLOP/s, ~40 % of peak (before ~26 %).
+   Two products per launch need more than 255 registers per thread and are 3x slower.
+
+**What failed, and what it teaches**
+
+| variant | result |
+|---|---|
+| one full residual | Si71 and C247 run; **Si279 fails after ~200 fs** (4 inner steps: later). Not cured by better weights, cured by the second full residual |
+| L carried in time instead of computed | Si71 fails after ~60 fs |
+| no frame, one full residual | fails after 0.4-1.2 ps (Si71, C71) |
+| newest orbitals turned to the frame every 4-25 steps | acts as a kick, fails within 50 steps; the whole history must be turned together |
+
+- **Stability depends on size and gap and shows up late.** A setting tested on 71 atoms for 400 fs says little about 279 atoms. The residual is the early
+  warning: flat near 1e-4 in good runs, growing e-fold in ~40 steps in bad ones, long before energy or forces look wrong.
+- **Rigid rotation of the crystal must be removed** from the start velocities: P and the frame belong to the start orientation. In C71 off-diagonal L
+  grew linearly to 0.025 Ha in 1.4 ps with rotation and stayed at 0.005 Ha without.
+
+**Where the time goes now** (849 atoms): dense products 59 %, sparse products 25 %, K and W 8 %, assembly, forces and the rest 8 %.
+
+**Next**
+1. RTX 3090 measurement. Small crystals will not fill it: the projection of Si279 has only 10 active tiles and is ~3x less efficient than the other
+   products already on 14 compute units. Splitting the sum over k into separate work-groups would fix that.
+2. Several crystals or replicas in one launch, for the same reason.
+3. Start without the CPU diagonalization, which dominates short runs above ~1000 atoms.
+4. Why cutting the localized orbitals fails. The free rotation found here is a candidate (localized orbitals were cut without any frame); not tested.

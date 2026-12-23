@@ -387,7 +387,7 @@ Tiled Jacobi (`gpu_tiled_jacobi.cl`) already does f64 inner sweeps, compound 2×
 - [ ] Measure GPU event time, host wall time, systems/second — target: `tests/gpu_sched.rs`
 
 ### 7.4 QM/QM electrostatic coupling — inter-fragment polarization (Stage 8)
-- 2026-12-23 (awaiting user confirmation): CPU prototype with propagated charges, no coupled SCC loop — `methods/dftb/dftb_cpu.rs::eval_carried_charges`, `v_ext`, `qmqm/xl_charges.rs`, `tests/md_shadow.rs::coupled_waters_shadow_md`. GPU: single-fragment shadow MD only; step without eigensolver in `qmqm/gpu_shadow.{cl,rs}` (carried orbitals, periodic frame refresh; coupling still missing on the GPU). Nanocrystals: full GPU MD step with occupied orbitals only, `methods/sparse/shadow_solid.{rs,cl}`, tested to 1 ps (Si279, C247) and 30 fs (Si849).
+- 2026-12-23 (awaiting user confirmation): CPU prototype with propagated charges, no coupled SCC loop — `methods/dftb/dftb_cpu.rs::eval_carried_charges`, `v_ext`, `qmqm/xl_charges.rs`, `tests/md_shadow.rs::coupled_waters_shadow_md`. GPU: single-fragment shadow MD only; step without eigensolver in `qmqm/gpu_shadow.{cl,rs}` (carried orbitals, periodic frame refresh; coupling still missing on the GPU). Nanocrystals: full GPU MD step with occupied orbitals only, `methods/sparse/shadow_solid.{rs,cl}`, tested to 1 ps (Si279 5.7 ms/step, C247) and 225 fs (Si849 78 ms/step, GTX 1650).
 - [ ] `inter_fragment_vext` OpenCL kernel (D6) — target: `qmqm/gpu_matrix_ops.cl::inter_fragment_vext` (new)
 - [ ] System/Fragment architecture (D12) — target: `qmqm/gpu_driver.rs` (System = convergence unit, Fragment = diagonalized block)
 - [ ] GPU SCC with inter-fragment coupling — target: `qmqm/gpu_driver.rs::gpu_solve_scc_qmqm`

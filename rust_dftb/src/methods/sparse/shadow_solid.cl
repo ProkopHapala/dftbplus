@@ -1,18 +1,26 @@
 // Orbital step of shadow MD for large gapped systems, occupied orbitals only (driver: shadow_solid.rs; staging macros: gpu_shadow_common.cl).
 // H, S, P (preconditioner), K = C Ct, W live on atom-pair patterns in 4 x 4 blocks; the orbitals C are dense, N physical rows x LD columns.
 // Rows of H atoms are not padded: a block column c >= n_orb of an H atom is zero, so the row it would multiply (next atom) does not matter;
-// the matrices have 3 spare rows for the last atom. Build constants: N, NO = LD (occupied, rounded up to 8, spare columns zero), LN = 88, LSZ = 121.
+// the matrices have 3 spare rows for the last atom. Build constants: N, NO = LD (occupied, rounded up to 8, spare columns zero), LN = tile edge, RB = 8 or 12 = edge of the block held in registers by one work-item, LSZ = (LN/RB)^2.
 #define LD NO
 #define X4(X, i, j) vload4(0, (X) + (long)(i) * LD + (j))
 #define STAGE_R(L, KN, WID, X) \
     for (int t = lid * 4; t < TK * LN; t += LSZ * 4) { const int m = t / TK, kk = t - m * TK, gk = k0 + kk; \
         const float4 v4 = (gk < (KN) && m < (WID)) ? X4(X, m, gk) : (float4)(0.0f); \
         L[kk * LS + m] = v4.s0; L[(kk + 1) * LS + m] = v4.s1; L[(kk + 2) * LS + m] = v4.s2; L[(kk + 3) * LS + m] = v4.s3; }
-#define TILE_VARS const int lid = get_local_id(0); const int gi8 = (lid / NB) * 8, gj8 = (lid % NB) * 8; \
+#define TILE_VARS const int lid = get_local_id(0); const int gi8 = lid / (LN / RB) * RB, gj8 = lid % (LN / RB) * RB; \
     const int IO = (int)get_group_id(1) * LN, JO = (int)get_group_id(2) * LN
 #define WGS __kernel __attribute__((reqd_work_group_size(LSZ, 1, 1)))
-#define EACH_TILE(NI, NJ, BODY) for (int r = 0; r < 8; ++r) for (int c = 0; c < 8; ++c) { const int i = IO + gi8 + r, j = JO + gj8 + c; if (i < (NI) && j < (NJ)) { BODY } }
-#define AT(a, r, c) (((float*)&a[r])[c])
+#define EACH_TILE(NI, NJ, BODY) for (int r = 0; r < RB; ++r) for (int c = 0; c < RB; ++c) { const int i = IO + gi8 + r, j = JO + gj8 + c; if (i < (NI) && j < (NJ)) { BODY } }
+// Accumulators of one work-item, RB x RB. Per k: 2 RB local loads for RB^2 multiply-adds, so a larger block is limited less by local memory.
+#define RQ (RB / 4)
+#define AT(a, r, c) (((float*)&a[(r) * RQ])[c])
+#define TACC(a) float4 a[RB * RQ]; for (int e = 0; e < RB * RQ; ++e) a[e] = 0.0f
+#define TMUL(a, P, Q) for (int kk = 0; kk < TK; ++kk) { float4 pv[RQ], qv[RQ]; \
+        for (int e = 0; e < RQ; ++e) { pv[e] = vload4(0, P + kk * LS + gi8 + 4 * e); qv[e] = vload4(0, Q + kk * LS + gj8 + 4 * e); } \
+        for (int e = 0; e < RQ; ++e) for (int c = 0; c < RQ; ++c) { \
+            a[(4 * e) * RQ + c] = fma((float4)pv[e].x, qv[c], a[(4 * e) * RQ + c]); a[(4 * e + 1) * RQ + c] = fma((float4)pv[e].y, qv[c], a[(4 * e + 1) * RQ + c]); \
+            a[(4 * e + 2) * RQ + c] = fma((float4)pv[e].z, qv[c], a[(4 * e + 2) * RQ + c]); a[(4 * e + 3) * RQ + c] = fma((float4)pv[e].w, qv[c], a[(4 * e + 3) * RQ + c]); } }
 
 // New guess G from the history, stored in the ring and as the working copy C.
 __kernel void sg_guess(__global float* hist, __global const float* U, const int head, __global float* C) {
@@ -28,6 +36,9 @@ __kernel void sg_hscc(__global const uint* brow, __global const uint* col, __glo
 
 // Sparse x dense: one work-group = one atom x 128 columns, one work-item = 4 rows x 4 columns. BT blocks are staged at a time.
 #define BT 8
+#ifndef LOWER
+#define LOWER 0.72f
+#endif
 #define SPARSE_VARS const int lid = get_local_id(0), at = get_group_id(1), j0 = (int)get_group_id(0) * 128 + lid * 4; __local int o[BT]
 #define SPARSE_LOOP(STAGE_B, ACC) for (uint b0 = row[at]; b0 < row[at + 1]; b0 += BT) { const int nb = min((uint)BT, row[at + 1] - b0); \
         if (lid < nb) o[lid] = orb0[col[b0 + lid]]; for (int t = lid; t < nb * 4; t += 32) { STAGE_B } LFENCE; \
@@ -41,57 +52,74 @@ void sg_apply(__global const uint* row, __global const uint* col, __global const
     SPARSE_LOOP(vstore4(vload4(t, H + (long)b0 * 16), t, LH); vstore4(vload4(t, S + (long)b0 * 16), t, LO);, ROW4(h, LH); ROW4(s, LO);)
     if (j0 < LD) for (int r = 0; r < (int)norb[at]; ++r) { const long e = (long)(orb0[at] + r) * LD + j0; vstore4(h[r], 0, HX + e); vstore4(s[r], 0, SX + e); }
 }
-// C -= w P X; res = largest |P X| of the work-group
+// X = P T w, C -= X; w = Chebyshev weight of each orbital i for the spectrum of P(H - e_i S), which lies between f(e_c) and f(e_top),
+// f(e) = (e - e_i)/(e - e_mid). Cutting P moves the lower end down (0.39 -> 0.28 in Si279, test precond_spectrum), hence LOWER. edge = (e_mid, 1/(e_c - e_mid), 1/(e_top - e_mid), cosine of the inner step). res = largest |P T| of the work-group
 __kernel __attribute__((reqd_work_group_size(32, 1, 1)))
 void sg_precond(__global const uint* row, __global const uint* col, __global const int* orb0, __global const uint* norb, __global const float* P,
-                __global const float* X, const float w, __global float* C, __global float* res) {
+                __global const float* X, const float4 edge, __global const float* eps, __global float* C, __global float* XO, __global float* res) {
     SPARSE_VARS; __local float LP[BT * 16]; float4 h[4]; for (int r = 0; r < 4; ++r) h[r] = 0.0f;
     SPARSE_LOOP(vstore4(vload4(t, P + (long)b0 * 16), t, LP);, ROW4(h, LP);)
     float4 m = 0.0f;
-    if (j0 < LD) for (int r = 0; r < (int)norb[at]; ++r) { const long e = (long)(orb0[at] + r) * LD + j0; vstore4(vload4(0, C + e) - w * h[r], 0, C + e); m = fmax(m, fabs(h[r])); }
+    if (j0 < LD) {
+        const float4 d = edge.x - vload4(0, eps + j0), a = 1.0f + d * edge.y, b = 1.0f + d * edge.z, lo = LOWER * fmin(a, b), hi = 1.03f * fmax(a, b), w = 2.0f / (lo + hi - (hi - lo) * edge.w);
+        for (int r = 0; r < (int)norb[at]; ++r) { const long e = (long)(orb0[at] + r) * LD + j0; const float4 x = w * h[r]; vstore4(x, 0, XO + e); vstore4(vload4(0, C + e) - x, 0, C + e); m = fmax(m, fabs(h[r])); }
+    }
     __local float mx[32]; mx[lid] = fmax(fmax(m.x, m.y), fmax(m.z, m.w)); LFENCE;
     if (lid == 0) { float a = 0.0f; for (int k = 0; k < 32; ++k) a = fmax(a, mx[k]); res[at * get_num_groups(0) + get_group_id(0)] = a; }
 }
+// T -= H X - S X diag(eps): the residual after C -= X, with the off-diagonal multipliers left out (they are small, and X is a correction)
+__kernel __attribute__((reqd_work_group_size(32, 1, 1)))
+void sg_update(__global const uint* row, __global const uint* col, __global const int* orb0, __global const uint* norb, __global const float* H, __global const float* S,
+               __global const float* X, __global const float* eps, __global float* T) {
+    SPARSE_VARS; __local float LH[BT * 16], LO[BT * 16]; float4 h[4], s[4]; for (int r = 0; r < 4; ++r) { h[r] = 0.0f; s[r] = 0.0f; }
+    SPARSE_LOOP(vstore4(vload4(t, H + (long)b0 * 16), t, LH); vstore4(vload4(t, S + (long)b0 * 16), t, LO);, ROW4(h, LH); ROW4(s, LO);)
+    if (j0 < LD) { const float4 w = vload4(0, eps + j0); for (int r = 0; r < (int)norb[at]; ++r) { const long e = (long)(orb0[at] + r) * LD + j0; vstore4(vload4(0, T + e) - h[r] + w * s[r], 0, T + e); } }
+}
 
-// A = Ct HC, R = 1 - Ct SC, both symmetric
-WGS void sg_project(__global const float* C, __global const float* HC, __global const float* SC, __global float* A, __global float* R) {
+// One product per launch: two accumulator blocks of 12 x 12 exceed the 255 registers of a thread, and spilling costs a factor of 3.
+// O = Ct X (one = 0) or 1 - Ct X (one = 1), symmetric
+WGS void sg_project(__global const float* C, __global const float* X, __global float* O, const int one) {
     TILE_VARS; if (JO < IO) return;
-    __local float P[TK * LS], Q[TK * LS], Q2[TK * LS]; float8 a[8], b[8]; ZERO(a, float8); ZERO(b, float8);
+    __local float P[TK * LS], Q[TK * LS]; TACC(a);
+    for (int k0 = 0; k0 < N; k0 += TK) { STAGE(P, N, LD - IO, X4(C, gk, IO + m)) STAGE(Q, N, LD - JO, X4(X, gk, JO + m)) LFENCE; TMUL(a, P, Q) LFENCE; }
+    EACH_TILE(LD, LD, if (j >= i) { const float v = AT(a, r, c); const float x = one ? (i == j ? 1.0f : 0.0f) - v : v; O[(long)i * LD + j] = x; O[(long)j * LD + i] = x; })
+}
+__kernel void sg_eps(__global const float* A, __global float* eps) { const long i = get_global_id(0); eps[i] = A[i * LD + i]; }
+// A is nearly diagonal and R small, so products R A are taken with diag(A) = eps only.
+// last = 0: L = A + (RA + AR)/2, multipliers. last = 1: M = 1 + R/2 (orthonormalization) and L = A + RA + AR/2, so that C L = U Lambda.
+__kernel void sg_multipliers(__global const float* A, __global const float* R, __global const float* eps, __global float* M, __global float* L, const int last) {
+    const int j = get_global_id(0) * 4, i = get_global_id(1); const long e = (long)i * LD + j;
+    const float4 r = vload4(0, R + e), ej = vload4(0, eps + j); const float ei = eps[i];
+    vstore4(vload4(0, A + e) + r * ((last ? 1.0f : 0.5f) * ej + 0.5f * ei), 0, L + e);
+    if (last) vstore4(0.5f * r - convert_float4((int4)(j, j + 1, j + 2, j + 3) == (int4)(i)), 0, M + e);
+}
+// Rotation of X (at `off`) towards the frame B = S0 C0: antisymmetric part of Xt B
+WGS void sg_frame(__global const float* X0, const int slot, __global const float* B, __global float* T) {
+    TILE_VARS; if (JO < IO) return; __global const float* X = X0 + (long)slot * N * LD;
+    __local float P[TK * LS], P2[TK * LS], Q[TK * LS], Q2[TK * LS]; TACC(a); TACC(b);
     for (int k0 = 0; k0 < N; k0 += TK) {
-        STAGE(P, N, LD - IO, X4(C, gk, IO + m)) STAGE(Q, N, LD - JO, X4(HC, gk, JO + m)) STAGE(Q2, N, LD - JO, X4(SC, gk, JO + m)) LFENCE;
-        ACC88(a, P, Q) ACC88(b, P, Q2) LFENCE;
+        STAGE(P, N, LD - IO, X4(X, gk, IO + m)) STAGE(P2, N, LD - IO, X4(B, gk, IO + m)) STAGE(Q, N, LD - JO, X4(B, gk, JO + m)) STAGE(Q2, N, LD - JO, X4(X, gk, JO + m)) LFENCE;
+        TMUL(a, P, Q) TMUL(b, P2, Q2) LFENCE;
     }
-    EACH_TILE(LD, LD, if (j >= i) { const long e = (long)i * LD + j; const long t = (long)j * LD + i; const float x = AT(a, r, c); const float y = (i == j ? 1.0f : 0.0f) - AT(b, r, c);
-        A[e] = x; A[t] = x; R[e] = y; R[t] = y; })
+    EACH_TILE(LD, LD, if (j >= i) { const float x = 0.5f * (AT(a, r, c) - AT(b, r, c)); T[(long)i * LD + j] = x; T[(long)j * LD + i] = -x; })
 }
-// last = 0: L = A + (RA + AR)/2, multipliers of the inner steps.
-// last = 1: M = 1 + R/2 + 3/8 RR (Loewdin) and L = A + RA + AR/2 = M (Mt A M), so that C L = U Lambda, to second order in R.
-WGS void sg_correct(__global const float* R, __global const float* A, __global float* M, __global float* L, const int last) {
-    TILE_VARS; if (JO < IO) return;
-    __local float P[TK * LS], P2[TK * LS], Q[TK * LS], Q2[TK * LS]; float8 a[8], b[8], q[8]; ZERO(a, float8); ZERO(b, float8); ZERO(q, float8);
-    for (int k0 = 0; k0 < LD; k0 += TK) {
-        STAGE(P, LD, LD - IO, X4(R, gk, IO + m)) STAGE(P2, LD, LD - IO, X4(A, gk, IO + m)) STAGE(Q, LD, LD - JO, X4(A, gk, JO + m)) STAGE(Q2, LD, LD - JO, X4(R, gk, JO + m)) LFENCE;
-        ACC88(a, P, Q) ACC88(b, P2, Q2) if (last) ACC88(q, P, Q2) LFENCE;
-    }
-    const float w1 = last ? 1.0f : 0.5f;
-    EACH_TILE(LD, LD, if (j >= i) { const long e = (long)i * LD + j; const long t = (long)j * LD + i; const float x = AT(a, r, c); const float y = AT(b, r, c);
-        L[e] = A[e] + w1 * x + 0.5f * y; L[t] = A[e] + w1 * y + 0.5f * x;
-        if (last) { const float z = (i == j ? 1.0f : 0.0f) + 0.5f * R[e] + 0.375f * AT(q, r, c); M[e] = z; M[t] = z; } })
+// O(oslot) = X(slot) + w Y(yslot) T
+WGS void sg_turn(__global const float* X, const int slot, __global const float* Y, const int yslot, __global const float* T, const float w, __global float* O, const int oslot) {
+    TILE_VARS; __local float P[TK * LS], Q[TK * LS]; TACC(a); const long nn = (long)N * LD;
+    for (int k0 = 0; k0 < LD; k0 += TK) { STAGE_R(P, LD, N - IO, Y + yslot * nn + (long)IO * LD) STAGE(Q, LD, LD - JO, X4(T, gk, JO + m)) LFENCE; TMUL(a, P, Q) LFENCE; }
+    EACH_TILE(N, LD, const long e = (long)i * LD + j; O[oslot * nn + e] = X[slot * nn + e] + w * AT(a, r, c);)
 }
-// T = HC - SC L
-WGS void sg_resid(__global const float* HC, __global const float* SC, __global const float* L, __global float* T) {
-    TILE_VARS; __local float P[TK * LS], Q[TK * LS]; float8 a[8]; ZERO(a, float8);
-    for (int k0 = 0; k0 < LD; k0 += TK) { STAGE_R(P, LD, N - IO, SC + (long)IO * LD) STAGE(Q, LD, LD - JO, X4(L, gk, JO + m)) LFENCE; ACC88(a, P, Q) LFENCE; }
-    EACH_TILE(N, LD, const long e = (long)i * LD + j; T[e] = HC[e] - AT(a, r, c);)
+// T = HC - SC L (add = 0) or T -= HC - SC L (add = 1)
+WGS void sg_resid(__global const float* HC, __global const float* SC, __global const float* L, __global float* T, const int add) {
+    TILE_VARS; __local float P[TK * LS], Q[TK * LS]; TACC(a);
+    for (int k0 = 0; k0 < LD; k0 += TK) { STAGE_R(P, LD, N - IO, SC + (long)IO * LD) STAGE(Q, LD, LD - JO, X4(L, gk, JO + m)) LFENCE; TMUL(a, P, Q) LFENCE; }
+    EACH_TILE(N, LD, const long e = (long)i * LD + j; const float x = HC[e] - AT(a, r, c); T[e] = add ? T[e] - x : x;)
 }
-// U = C M, E = C L
-WGS void sg_right(__global const float* C, __global const float* M, __global const float* L, __global float* U, __global float* E) {
-    TILE_VARS; __local float P[TK * LS], Q[TK * LS], Q2[TK * LS]; float8 a[8], b[8]; ZERO(a, float8); ZERO(b, float8);
-    for (int k0 = 0; k0 < LD; k0 += TK) {
-        STAGE_R(P, LD, N - IO, C + (long)IO * LD) STAGE(Q, LD, LD - JO, X4(M, gk, JO + m)) STAGE(Q2, LD, LD - JO, X4(L, gk, JO + m)) LFENCE;
-        ACC88(a, P, Q) ACC88(b, P, Q2) LFENCE;
-    }
-    EACH_TILE(N, LD, const long e = (long)i * LD + j; U[e] = AT(a, r, c); E[e] = AT(b, r, c);)
+// U = C M
+WGS void sg_right(__global const float* C, __global const float* M, __global float* U) {
+    TILE_VARS; __local float P[TK * LS], Q[TK * LS]; TACC(a);
+    for (int k0 = 0; k0 < LD; k0 += TK) { STAGE_R(P, LD, N - IO, C + (long)IO * LD) STAGE(Q, LD, LD - JO, X4(M, gk, JO + m)) LFENCE; TMUL(a, P, Q) LFENCE; }
+    EACH_TILE(N, LD, U[(long)i * LD + j] = AT(a, r, c);)
 }
 // K = U Ut and W = 2 U Et on one atom pair (i <= j) and its mirror
 __kernel __attribute__((reqd_work_group_size(32, 1, 1)))
@@ -115,9 +143,9 @@ __kernel void sg_charges(__global const uint* row, __global const float* K, __gl
     for (uint b = row[i]; b < row[i + 1]; ++b) { const float16 x = vload16(b, K) * vload16(b, S); const float8 y = x.lo + x.hi; const float4 z = y.lo + y.hi; q += z.x + z.y + z.z + z.w; }
     q = 2.0f * q - q0[i]; dq[i] = q; dd[i] = q - dn[i];
 }
-// Diagonal of (1 + R + RR) A, the band energy per orbital (half)
-__kernel void sg_band(__global const float* A, __global const float* R, __global const float* M, __global float* e) {
-    const int i = get_global_id(0); float s = 0.0f;
-    for (int k = 0; k < LD; ++k) { const long o = (long)i * LD + k; const float q = (M[o] - (k == i ? 1.0f : 0.0f) - 0.5f * R[o]) * (1.0f / 0.375f); s += (R[o] + q) * A[o]; }
-    e[i] = A[(long)i * LD + i] + s;
+// Diagonal of (1 + R + RR/4) A, the band energy per orbital (half); RR with diag(A) only
+__kernel void sg_band(__global const float* A, __global const float* R, __global const float* eps, __global float* e) {
+    const long i = get_global_id(0); float8 s = 0.0f;
+    for (int k = 0; k < LD; k += 8) { const float8 r = vload8(0, R + i * LD + k); s += r * (vload8(0, A + i * LD + k) + 0.25f * eps[i] * r); }
+    const float4 t = s.lo + s.hi; e[i] = eps[i] + (t.x + t.y + t.z + t.w);
 }

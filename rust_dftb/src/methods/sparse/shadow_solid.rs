@@ -1,13 +1,18 @@
 //! Shadow MD of large gapped systems (nanocrystals) on the GPU: carried charges, carried occupied orbitals, no eigensolver, no SCC loop.
 //!
 //! One step at new coordinates: H0, S on the pair pattern; H from the carried charges; guess G of the occupied orbitals from their history;
-//! `n_inner` steps `C -= w_k P (H C - S C L)` with multipliers L fixed for the whole step; Loewdin orthonormalization; K, W on the pair
-//! pattern; charges, energy, forces. Work: about 16 N n_occ^2 multiply-adds, i.e. 4 N^3 at half filling, and products with sparse matrices.
+//! residual `T = H G - S G L`; `n_inner` steps `X = P T w, C -= X, T -= H X - S X L`, with the full L in the first `n_exact` residuals and
+//! diag(L), i.e. sparse products only, in the others;
+//! orthonormalization; K, W on the pair pattern; charges, energy, forces. Dense products: `n_exact` with L, 2 x 2 symmetric projections, 2 final.
 //!
 //! The virtual space enters only through P = sum_v u_v u_v^T/(e_v - e_mid), cut to atom pairs within `r_precond` and made ONCE from the
-//! orbitals of the start geometry. The error of a step contracts by rho = (W/2)/(gap + W/2) (W: occupied band width), improved by the
-//! Chebyshev weights w_k. P stays valid while the atoms stay near their sites and the gap stays open: not for melting or bond breaking.
+//! orbitals of the start geometry. P stays valid while the atoms stay near their sites and the gap stays open: not for melting or bond
+//! breaking, and not for a crystal that rotates as a whole (remove the angular momentum of the start velocities).
 //! `residual` in the result monitors this; the step fails when it exceeds `MAX_RESIDUAL`.
+//!
+//! Frame: the step relies on L being nearly diagonal. A rotation inside the occupied block costs no energy, so nothing damps it and L would
+//! drift away from diagonal (CPU runs with one full residual fail after 0.4-1.2 ps). Every `ALIGN` steps each history matrix is turned to the start orbitals.
+//! Turning only the newest orbitals now and then acts as a kick and fails within 50 steps.
 
 use crate::core::error::{DftbError, Result};
 use crate::methods::dftb::dftb_cpu::DftbCpu;
@@ -20,15 +25,21 @@ use nalgebra::DMatrix;
 use ocl::{builders::ProgramBuilder, Buffer, Kernel, Program};
 
 const HK: usize = 6;
-const LN: usize = 88;
+const LN: usize = 96;
+const RB: usize = 12;
 const ANG2BOHR: f64 = 1.889_726_133;
 /// Largest element of P(HC - SCL) allowed at the first inner step; in stable runs it is about 1e-3.
 const MAX_RESIDUAL: f32 = 0.1;
+/// Steps between two alignments of the orbital history (25-200 tested over 1.5 ps).
+const ALIGN: usize = 100;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ShadowSolidConfig {
-    /// Inner steps. Tested over 1 ps at 300 K: 4 for Si (3 fails after ~200 fs), 3 for diamond (2 also held for 400 fs).
+    /// Inner steps. Tested over 1.5 ps at 300 K: 3 for Si (2 fails after 160 fs), 2 for diamond (1 fails after 60 fs).
     pub n_inner: usize,
+    /// Residuals computed with the full multipliers L (one dense product each); the others use diag(L). Use 2: with 1, Si279 fails after
+    /// ~200 fs although Si71 runs, because off-diagonal L is not small against the gap (0.114 Ha there).
+    pub n_exact: usize,
     /// Range of the preconditioner, Angstrom. Tested: 4.0 for Si, 2.6 for diamond.
     pub r_precond: f64,
     /// Pairs up to cutoff + skin are listed; the lists are rebuilt when an atom has moved by skin/2.
@@ -108,10 +119,14 @@ pub struct ShadowSolid {
     k_guess: Kernel,
     seq: Vec<(&'static str, Kernel)>, // orbital step after the guess, up to the charges, in order
     k_band: Kernel,
+    k_frame: Kernel, // rotation of one history matrix towards the frame -> m
+    k_turn: Kernel,
     /// [band energy, repulsion, charge terms] of the last step, Ha
     pub energy_parts: [f64; 3],
     head: i32,
-    rho: f64,
+    edge: [f32; 3],
+    n_step: usize,
+    eps: Buffer<f32>,
     hx: Vec<f32>, hf: Vec<f32>, hg: Vec<f32>, hv: Vec<f32>, hn: Vec<f32>, hq: Vec<f32>, hb: Vec<f32>, hr: Vec<f32>,
 }
 
@@ -119,7 +134,7 @@ impl ShadowSolid {
     /// `cpu` holds a diagonalization (orbitals and energies) at `cpu.coords`, for any reasonable charges; `settle` makes it self-consistent.
     pub fn new(gpu: SparseBsr4Gpu, cpu: &DftbCpu, repulsive: &[Option<RepulsiveSpline>], species_names: &[String], cfg: ShadowSolidConfig) -> Result<Self> {
         let (na, n, no) = (cpu.n_atoms, cpu.n_orbs, cpu.n_occ);
-        if n % 2 != 0 || no == 0 || no >= n || cfg.n_inner == 0 || !(cfg.skin > 0.0) || cpu.ctx.atom_n_orb.iter().any(|&k| k != 1 && k != 4) {
+        if n % 2 != 0 || no == 0 || no >= n || cfg.n_inner == 0 || cfg.n_exact == 0 || !(cfg.skin > 0.0) || cpu.ctx.atom_n_orb.iter().any(|&k| k != 1 && k != 4) {
             return Err(DftbError::InvalidInput(format!("ShadowSolid: n={n} (must be even) n_occ={no} {cfg:?}; atoms must have 1 or 4 orbitals")));
         }
         let ld = no.div_ceil(8) * 8;
@@ -143,13 +158,16 @@ impl ShadowSolid {
         let mut p_val = vec![0.0f32; p_col.len() * 16];
         for i in 0..na { for b in p_row[i] as usize..p_row[i + 1] as usize { let j = p_col[b] as usize;
             for r in 0..cpu.ctx.atom_n_orb[i] as usize { for c in 0..cpu.ctx.atom_n_orb[j] as usize { p_val[b * 16 + r * 4 + c] = p[(orb0[i] as usize + r, orb0[j] as usize + c)] as f32; } } } }
-        let rho = 0.5 * (e[no - 1] - e[0]) / (e[no] - mid);
+        let edge = [mid as f32, (1.0 / (e[no] - mid)) as f32, (1.0 / (e[n - 1] - mid)) as f32];
+        let b = &cpu.s * cpu.eigenvectors.columns(0, no);
+        let mut b0 = vec![0.0f32; (n + 3) * ld];
+        for i in 0..n { for k in 0..no { b0[i * ld + k] = b[(i, k)] as f32; } }
 
         let mut u0 = vec![0.0f32; (n + 3) * ld];
         for i in 0..n { for k in 0..no { u0[i * ld + k] = cpu.eigenvectors[(i, k)] as f32; } }
 
         let queue = gpu.runtime().queue().clone();
-        let src = format!("#define N {n}\n#define NO {ld}\n#define LN {LN}\n#define LSZ {}\n#define TK 16\n#define HK {HK}\n{}{}", (LN / 8) * (LN / 8), include_str!("../../qmqm/gpu_shadow_common.cl"), include_str!("shadow_solid.cl"));
+        let src = format!("#define N {n}\n#define NO {ld}\n#define LN {LN}\n#define RB {RB}\n#define LSZ {}\n#define TK 16\n#define HK {HK}\n{}{}", (LN / RB) * (LN / RB), include_str!("../../qmqm/gpu_shadow_common.cl"), include_str!("shadow_solid.cl"));
         let mut b = ProgramBuilder::new();
         b.devices(gpu.runtime().device().clone()).src(src);
         let prog = b.build(gpu.runtime().context()).map_err(map_ocl_err)?;
@@ -158,10 +176,14 @@ impl ShadowSolid {
         let at4 = || gpu.zero_f32(4 * na);
         let (u, c, hc, sc, t, a, r, m, l) = (gpu.buf_f32(&u0)?, orb()?, orb()?, orb()?, orb()?, occ()?, occ()?, occ()?, occ()?);
         let hist = gpu.zero_f32(HK * n * ld)?;
+        let frame = gpu.buf_f32(&b0)?;
         let n_res = na * ld.div_ceil(128);
         let lists = Self::make_lists(&gpu, &cpu.coords, &species, &sk, repulsive, cfg.skin)?;
         let k_guess = Kernel::builder().program(&prog).name("sg_guess").queue(queue.clone()).global_work_size(n * ld / 4).arg(&hist).arg(&u).arg(0i32).arg(&c).build().map_err(map_ocl_err)?;
         let k_band = Kernel::builder().program(&prog).name("sg_band").queue(queue.clone()).global_work_size(ld).arg(&a).arg(&r).arg(&m).arg(&gpu.zero_f32(ld)?).build().map_err(map_ocl_err)?;
+        let w = (LN / RB) * (LN / RB);
+        let k_frame = Kernel::builder().program(&prog).name("sg_frame").queue(queue.clone()).global_work_size([w, ld.div_ceil(LN), ld.div_ceil(LN)]).local_work_size([w, 1, 1]).arg(&hist).arg(0i32).arg(&frame).arg(&m).build().map_err(map_ocl_err)?;
+        let k_turn = Kernel::builder().program(&prog).name("sg_turn").queue(queue.clone()).global_work_size([w, n.div_ceil(LN), ld.div_ceil(LN)]).local_work_size([w, 1, 1]).arg(&hist).arg(0i32).arg(&hist).arg(0i32).arg(&m).arg(0.5f32).arg(&hc).arg(0i32).build().map_err(map_ocl_err)?;
         let mut s = Self {
             norb: gpu.buf_u32(&cpu.ctx.atom_n_orb.iter().map(|&x| x as u32).collect::<Vec<_>>())?, orb0: gpu.buf_i32(&orb0)?, sp: gpu.buf_u32(&species.iter().map(|&x| x as u32).collect::<Vec<_>>())?,
             onsite: gpu.buf_f32(&onsite)?, q0b: gpu.buf_f32(&cpu.q0.iter().map(|&x| x as f32).collect::<Vec<_>>())?,
@@ -171,10 +193,11 @@ impl ShadowSolid {
             hist, u, c, hc, sc, t, a, r, m, l, band: gpu.zero_f32(ld)?, res: gpu.zero_f32(n_res)?,
             hx: species.iter().flat_map(|&s| [0.0, 0.0, 0.0, cpu.gamma_table.hubbard_u[s as usize] as f32]).collect(),
             hf: vec![0.0; 4 * na], hg: vec![0.0; 4 * na], hv: vec![0.0; na], hn: vec![0.0; na], hq: vec![0.0; na], hb: vec![0.0; ld], hr: vec![0.0; n_res],
-            lists, k_guess, k_band, seq: Vec::new(), energy_parts: [0.0; 3], head: 0, rho, prog, cfg, n_atom: na, n, ld, q0: cpu.q0.clone(), gamma: cpu.gamma_mat.clone(), species, sk, repulsive: repulsive.to_vec(), rep_max_int: rep.2, gpu,
+            lists, k_guess, k_band, k_frame, k_turn, seq: Vec::new(), energy_parts: [0.0; 3], head: 0, edge, n_step: 0, eps: gpu.zero_f32(ld)?, prog, cfg, n_atom: na, n, ld, q0: cpu.q0.clone(), gamma: cpu.gamma_mat.clone(), species, sk, repulsive: repulsive.to_vec(), rep_max_int: rep.2, gpu,
         };
+        s.k_band.set_arg(2, &s.eps).map_err(map_ocl_err)?;
         s.k_band.set_arg(3, &s.band).map_err(map_ocl_err)?;
-        s.bind(rho)?;
+        s.bind()?;
         s.restart_history()?;
         Ok(s)
     }
@@ -212,32 +235,39 @@ impl ShadowSolid {
     }
 
     /// Build the kernel sequence for the current lists.
-    fn bind(&mut self, rho: f64) -> Result<()> {
+    fn bind(&mut self) -> Result<()> {
         let q = self.gpu.runtime().queue().clone();
         let (l, na, n, ld) = (&self.lists, self.n_atom, self.n, self.ld);
         let kb = |name: &'static str| { let mut b = Kernel::builder(); b.program(&self.prog).name(name).queue(q.clone()); b };
-        let tiles = |name: &'static str, i: usize, j: usize| { let mut b = kb(name); let w = (LN / 8) * (LN / 8); b.global_work_size([w, i.div_ceil(LN), j.div_ceil(LN)]).local_work_size([w, 1, 1]); b };
+        let tiles = |name: &'static str, i: usize, j: usize| { let mut b = kb(name); let w = (LN / RB) * (LN / RB); b.global_work_size([w, i.div_ceil(LN), j.div_ceil(LN)]).local_work_size([w, 1, 1]); b };
         let atoms = |name: &'static str| { let mut b = kb(name); b.global_work_size([ld.div_ceil(128) * 32, na]).local_work_size([32, 1]); b };
         let mut seq = Vec::new();
         macro_rules! add { ($n:literal, $b:expr) => { seq.push(($n, $b.build().map_err(map_ocl_err)?)) } }
         macro_rules! apply { () => { add!("sparse H,S x C", atoms("sg_apply").arg(&l.row).arg(&l.col).arg(&self.orb0).arg(&self.norb).arg(&l.h).arg(&l.s).arg(&self.c).arg(&self.hc).arg(&self.sc)) } }
-        macro_rules! project { () => { add!("CtHC, CtSC", tiles("sg_project", ld, ld).arg(&self.c).arg(&self.hc).arg(&self.sc).arg(&self.a).arg(&self.r)) } }
+        macro_rules! project { () => { add!("CtHC, CtSC", tiles("sg_project", ld, ld).arg(&self.c).arg(&self.hc).arg(&self.a).arg(0i32)); add!("CtHC, CtSC", tiles("sg_project", ld, ld).arg(&self.c).arg(&self.sc).arg(&self.r).arg(1i32)) } }
         add!("H of charges", kb("sg_hscc").global_work_size(l.n_block).arg(&l.brow).arg(&l.col).arg(&l.h0).arg(&l.s).arg(&self.v).arg(&l.h));
+        macro_rules! multipliers { ($last:expr) => {
+            add!("multipliers", kb("sg_eps").global_work_size(ld).arg(&self.a).arg(&self.eps));
+            add!("multipliers", kb("sg_multipliers").global_work_size([ld / 4, ld]).arg(&self.a).arg(&self.r).arg(&self.eps).arg(&self.m).arg(&self.l).arg($last as i32))
+        } }
+        apply!(); project!(); multipliers!(0);
+        add!("HC - SC L", tiles("sg_resid", n, ld).arg(&self.hc).arg(&self.sc).arg(&self.l).arg(&self.t).arg(0i32));
         for k in 0..self.cfg.n_inner {
-            let w = 1.0 / (1.0 - rho * (std::f64::consts::PI * (k as f64 + 0.5) / self.cfg.n_inner as f64).cos());
-            apply!();
-            if k == 0 { project!(); add!("correct", tiles("sg_correct", ld, ld).arg(&self.r).arg(&self.a).arg(&self.m).arg(&self.l).arg(0i32)); }
-            add!("HC - SC L", tiles("sg_resid", n, ld).arg(&self.hc).arg(&self.sc).arg(&self.l).arg(&self.t));
-            // the residual of the first inner step is reported; those of later steps land in `m`, which is scratch until the last "correct"
-            add!("sparse P x", atoms("sg_precond").arg(&self.p_row).arg(&self.p_col).arg(&self.orb0).arg(&self.norb).arg(&self.p_val).arg(&self.t).arg(w as f32).arg(&self.c).arg(if k == 0 { &self.res } else { &self.m }));
+            let e = ocl::prm::Float4::new(self.edge[0], self.edge[1], self.edge[2], (std::f64::consts::PI * (k as f64 + 0.5) / self.cfg.n_inner as f64).cos() as f32);
+            // X overwrites HC. The residual of the first step is reported; those of later steps land in `m`, scratch until the last multipliers
+            add!("sparse P x", atoms("sg_precond").arg(&self.p_row).arg(&self.p_col).arg(&self.orb0).arg(&self.norb).arg(&self.p_val).arg(&self.t).arg(e).arg(&self.eps).arg(&self.c).arg(&self.hc).arg(if k == 0 { &self.res } else { &self.m }));
+            if k + 1 == self.cfg.n_inner { break; }
+            if k + 1 < self.cfg.n_exact { // `u` is free between the guess and the end of the step
+                add!("sparse H,S x X", atoms("sg_apply").arg(&l.row).arg(&l.col).arg(&self.orb0).arg(&self.norb).arg(&l.h).arg(&l.s).arg(&self.hc).arg(&self.u).arg(&self.sc));
+                add!("HC - SC L", tiles("sg_resid", n, ld).arg(&self.u).arg(&self.sc).arg(&self.l).arg(&self.t).arg(1i32));
+            } else { add!("sparse H,S x X", atoms("sg_update").arg(&l.row).arg(&l.col).arg(&self.orb0).arg(&self.norb).arg(&l.h).arg(&l.s).arg(&self.hc).arg(&self.eps).arg(&self.t)); }
         }
-        apply!(); project!();
-        add!("correct", tiles("sg_correct", ld, ld).arg(&self.r).arg(&self.a).arg(&self.m).arg(&self.l).arg(1i32));
-        add!("C M, C L", tiles("sg_right", n, ld).arg(&self.c).arg(&self.m).arg(&self.l).arg(&self.u).arg(&self.t));
+        apply!(); project!(); multipliers!(1);
+        add!("C M, C L", tiles("sg_right", n, ld).arg(&self.c).arg(&self.m).arg(&self.u));
+        add!("C M, C L", tiles("sg_right", n, ld).arg(&self.c).arg(&self.l).arg(&self.t));
         add!("K, W on pattern", kb("sg_density").global_work_size((l.n_pairs + na) * 32).local_work_size(32).arg(&l.pairs).arg(&self.orb0).arg(&self.norb).arg(&self.u).arg(&self.t).arg(&l.k).arg(&l.w));
         add!("charges", kb("sg_charges").global_work_size(na).arg(&l.row).arg(&l.k).arg(&l.s).arg(&self.q0b).arg(&self.dn).arg(&self.dq).arg(&self.dd));
         self.seq = seq;
-        self.rho = rho;
         Ok(())
     }
 
@@ -245,6 +275,25 @@ impl ShadowSolid {
     pub fn restart_history(&mut self) -> Result<()> {
         let nn = self.n * self.ld;
         for k in 0..HK { self.u.cmd().copy(&self.hist, Some(k * nn), Some(nn)).enq().map_err(map_ocl_err)?; }
+        Ok(())
+    }
+
+    /// Turn every history matrix and the newest orbitals to the start orbitals: X <- X (1 + T + T T/2), T = antisymmetric part of Xt S0 C0.
+    fn align(&self) -> Result<()> {
+        let set = |k: &Kernel, i: u32, v: i32| k.set_arg(i, v).map_err(map_ocl_err);
+        for slot in 0..=HK {
+            let (x, at) = if slot < HK { (&self.hist, slot as i32) } else { (&self.u, 0) };
+            let (f, t) = (&self.k_frame, &self.k_turn);
+            f.set_arg(0, x).map_err(map_ocl_err)?; set(f, 1, at)?;
+            unsafe { f.enq().map_err(map_ocl_err)?; }
+            t.set_arg(0, x).map_err(map_ocl_err)?; set(t, 1, at)?;
+            for (y, yat, w, o, oat) in [(x, at, 0.5f32, &self.hc, 0), (&self.hc, 0, 1.0, x, at)] {
+                t.set_arg(2, y).map_err(map_ocl_err)?; set(t, 3, yat)?;
+                t.set_arg(5, w).map_err(map_ocl_err)?;
+                t.set_arg(6, o).map_err(map_ocl_err)?; set(t, 7, oat)?;
+                unsafe { t.enq().map_err(map_ocl_err)?; }
+            }
+        }
         Ok(())
     }
 
@@ -256,7 +305,7 @@ impl ShadowSolid {
         if !(moved < 0.5 * self.cfg.skin) {
             if !moved.is_finite() { return Err(DftbError::InvalidInput("ShadowSolid::step: coordinates are not finite".into())); }
             self.lists = Self::make_lists(&self.gpu, x, &self.species, &self.sk, &self.repulsive, self.cfg.skin)?;
-            self.bind(self.rho)?;
+            self.bind()?;
         }
         for i in 0..na { for c in 0..3 { self.hx[4 * i + c] = x[i][c] as f32; } self.hn[i] = (n[i] - self.q0[i]) as f32; }
         let (g, l, rt) = (&self.gpu, &self.lists, self.gpu.runtime());
@@ -283,6 +332,8 @@ impl ShadowSolid {
         g.hs_contract_dev(l.n_pairs, na, &l.pairs, &l.pairs_k, &self.xyzu, &self.sp, &self.norb, ns, &self.sk_meta, &self.sk_parm, &self.sk_ctrl, mc, [0.0; 4], &l.k, &l.w, &self.v, &l.pf, 1, 0, 0)?;
         g.force_gather_dev(na, &l.fp_ptr, &l.fp_list, &l.pf, &l.rp_ptr, &l.rp_list, &l.pf_rep, &self.gf, &self.f[0], &self.f[1], &self.f[2], &self.f[3], &self.f[4], l.n_pairs, l.n_rep, 1)?;
         rt.prof_tick("forces");
+        self.n_step += 1;
+        if self.n_step % ALIGN == 0 { self.align()?; rt.prof_tick("align"); }
         let l = &mut self.lists;
         g.read_f32(&self.f[4], &mut self.hf)?;
         g.read_f32(&self.gf2, &mut self.hg)?;

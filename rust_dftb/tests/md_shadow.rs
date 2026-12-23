@@ -55,6 +55,17 @@ fn velocities(mass: &[f64], t: f64, seed: u64) -> Vec<[f64; 3]> {
     v
 }
 
+/// Remove rigid rotation: a rotating crystal leaves the orbital frame and the preconditioner of its start orientation behind.
+fn stop_rotation(x: &[[f64; 3]], v: &mut [[f64; 3]], mass: &[f64]) {
+    use nalgebra::{Matrix3, Vector3};
+    let mt: f64 = mass.iter().sum();
+    let c = x.iter().zip(mass).fold(Vector3::zeros(), |a, (x, m)| a + Vector3::from(*x) * *m) / mt;
+    let (mut l, mut i) = (Vector3::zeros(), Matrix3::zeros());
+    for ((x, v), m) in x.iter().zip(v.iter()).zip(mass) { let r = Vector3::from(*x) - c; l += r.cross(&Vector3::from(*v)) * *m; i += (Matrix3::identity() * r.norm_squared() - r * r.transpose()) * *m; }
+    let w = i.try_inverse().expect("inertia tensor") * l;
+    for (x, v) in x.iter().zip(v.iter_mut()) { let u = w.cross(&(Vector3::from(*x) - c)); for k in 0..3 { v[k] -= u[k]; } }
+}
+
 fn kinetic(v: &[[f64; 3]], mass: &[f64]) -> f64 { v.iter().zip(mass).map(|(v, m)| 0.5 * m * KIN * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2])).sum() }
 
 fn rms(a: &[f64], b: &[f64]) -> f64 { (a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f64>() / a.len() as f64).sqrt() }
@@ -207,7 +218,7 @@ impl XlOrbitals {
 /// P = sum_v u_v u_v^T / (e_v - e_mid), cut to atom pairs closer than `rcut` (0 = no cut). e_mid = middle of the occupied band, so the
 /// error of a step contracts by rho = (W/2)/(gap + W/2), W = occupied band width. `nit` Chebyshev-weighted steps per MD step.
 /// `mask`: localized orbitals, coefficients farther than `rc` from the bond centre are zero (None = delocalized).
-struct OccStep { p: DMatrix<f64>, rho: f64, fill: f64, mask: Option<DMatrix<f64>>, cfill: f64 }
+struct OccStep { edge: [f64; 3], p: DMatrix<f64>, rho: f64, fill: f64, mask: Option<DMatrix<f64>>, cfill: f64 }
 /// Occupied space in localized orbitals: one trial orbital per bond (sp3 hybrids pointing at each other), projected and symmetrically
 /// orthonormalized. Returns (orbitals, bond centres).
 fn bond_orbitals(s: &Sys) -> (DMatrix<f64>, Vec<[f64; 3]>) {
@@ -253,7 +264,40 @@ impl OccStep {
             let d = (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt();
             if rcut > 0.0 && d > rcut { p[(i, j)] = 0.0; } else { kept += 1; }
         } }
-        OccStep { mask: None, cfill: 1.0, p, rho: 0.5 * (e[no - 1] - e[0]) / (e[no] - mid), fill: kept as f64 / (n * n) as f64 }
+        OccStep { edge: [mid, e[no], e[n - 1]], mask: None, cfill: 1.0, p, rho: 0.5 * (e[no - 1] - e[0]) / (e[no] - mid), fill: kept as f64 / (n * n) as f64 }
+    }
+    /// Cheap variant: only the first `exact` residuals contain the full multipliers L; later ones update the residual with diag(L) alone, i.e.
+    /// T -= (H X - S X diag L), a column scaling instead of a dense product. Off-diagonal L then changes convergence, not the fixed point.
+    /// Chebyshev weights per orbital: P(H - e_i S) has eigenvalues between f(e_c) and f(e_top), f(e) = (e - e_i)/(e - e_mid).
+    /// `l0`: multipliers from outside (carried in time), None = from the guess. Returns (C, L of the result, first residual, largest off-diagonal L).
+    fn step_diag<T: nalgebra::RealField + Copy>(&self, p: &DMatrix<T>, h: &DMatrix<T>, sm: &DMatrix<T>, g: &DMatrix<T>, nit: usize, exact: usize, l0: Option<DMatrix<T>>, cheap: bool, frame: Option<&DMatrix<T>>) -> (DMatrix<T>, DMatrix<T>, f64, f64) {
+        let t = |x: f64| nalgebra::convert::<f64, T>(x);
+        let f = |x: T| nalgebra::try_convert::<T, f64>(x).unwrap();
+        let no = g.ncols();
+        let one = DMatrix::<T>::identity(no, no);
+        let (hc, sc) = (h * g, sm * g);
+        let l = l0.unwrap_or_else(|| { let (a, r) = (g.transpose() * &hc, &one - g.transpose() * &sc); if cheap { return DMatrix::from_fn(no, no, |i, j| a[(i, j)] + r[(i, j)] * (a[(i, i)] + a[(j, j)]) * t(0.5)); } let ra = &r * &a; a + (&ra + ra.transpose()) * t(0.5) });
+        let mut off = l.clone(); off.fill_diagonal(T::zero());
+        let [mid, ec, et] = self.edge;
+        let w = |k: usize, i: usize| { let e = f(l[(i, i)]); let (a, b) = ((ec - e) / (ec - mid), (et - e) / (et - mid)); 1.0 / (0.5 * (a + b) - 0.5 * (a - b).abs() * (std::f64::consts::PI * (k as f64 + 0.5) / nit as f64).cos()) };
+        let (mut c, mut res, mut first) = (g.clone(), hc - sc * &l, 0.0);
+        for k in 0..nit {
+            let mut x = p * &res;
+            if k == 0 { first = f(x.amax()); }
+            for i in 0..no { let wi = t(w(k, i)); x.column_mut(i).scale_mut(wi); }
+            c -= &x;
+            if k + 1 == nit { break; }
+            let sx = sm * &x;
+            res -= h * &x;
+            if k + 1 < exact { res += sx * &l; } else { for i in 0..no { let e = l[(i, i)]; let y = sx.column(i) * e; let mut q = res.column_mut(i); q += y; } }
+        }
+        let (a, r) = (c.transpose() * (h * &c), &one - c.transpose() * (sm * &c));
+        let m = &one + &r * t(0.5) + &r * &r * t(0.375);
+        let m = if cheap { &one + &r * t(0.5) } else { m }; // cheap: no dense product with R
+        // frame = S0 C(start): turn the orbitals towards the start orbitals (first order), otherwise rotations inside the occupied block drift freely
+        let m = match frame { Some(b) => { let o = c.transpose() * b; m + (&o - o.transpose()) * t(0.5) } None => m };
+        let lam = m.transpose() * a * &m;
+        (&c * m, lam, first, f(off.amax()))
     }
     /// Returns S-orthonormal occupied orbitals and the residual norm (largest element of P G) of the first step.
     fn step<T: nalgebra::RealField + Copy>(&self, p: &DMatrix<T>, h: &DMatrix<T>, sm: &DMatrix<T>, g: &DMatrix<T>, nit: usize, frozen: bool) -> (DMatrix<T>, f64) {
@@ -286,6 +330,7 @@ fn run(file: &str, mode: &str, steps: usize, dt: f64, k0: Option<&DMatrix<f64>>)
     let mut s = load(file);
     let na = s.crd.len();
     let mut v = velocities(&s.mass, 300.0, file.split_once('#').map_or(0, |(_, k)| k.parse().unwrap()));
+    if mode.ends_with("norot") { stop_rotation(&s.crd, &mut v, &s.mass); }
     s.cpu.use_broyden(0.2);
     s.cpu.update_geometry(&s.crd).unwrap();
     let q0 = s.cpu.q0.clone();
@@ -295,6 +340,10 @@ fn run(file: &str, mode: &str, steps: usize, dt: f64, k0: Option<&DMatrix<f64>>)
     let mut u_old = u.clone();
     let mut xo = XlOrbitals::new(&u);
     let mut occ: Option<OccStep> = None;
+    let mut xlam: Option<XlOrbitals> = None;
+    let mut turn: Option<DMatrix<f64>> = None;
+    let mut turned = 0.0f64;
+    let mut frame32: Option<DMatrix<f32>> = None;
     let mut xl = XlCharges::new(na, &q, k0.map(|k| k.transpose().as_slice().to_vec())).unwrap();
     let mut out = Traj { e: vec![], res: 0.0, df: 0.0, de: 0.0, crd: vec![], diag: 0, ms: 0.0, rot: 0.0, gemm: 0.0, dead: usize::MAX };
     for step in 0..steps {
@@ -329,14 +378,15 @@ fn run(file: &str, mode: &str, steps: usize, dt: f64, k0: Option<&DMatrix<f64>>)
                 e = r.0; f = r.1.forces.clone(); q = r.2;
             }
             m if m.starts_with("occ") => { // "occ64|occ32 <Chebyshev steps> <rcut of P, A> <short 0|1> [<Lambda once per step 0|1> [<localization radius, A>]]"
-                let p: Vec<f64> = m.split(' ').skip(1).map(|x| x.parse().unwrap()).collect();
+                let p: Vec<f64> = m.split(' ').skip(1).filter(|&x| x != "norot").map(|x| x.parse().unwrap()).collect();
                 let no = s.cpu.n_occ;
                 if step == 0 {
                     let x = s.crd.clone(); // P belongs to the converged state at the start geometry
                     let x0: Vec<[f64; 3]> = (0..na).map(|i| std::array::from_fn(|c| x[i][c] - dt * v[i][c])).collect();
                     s.crd = x0; s.cpu.update_geometry(&s.crd).unwrap(); full_scc(&mut s, &q);
                     occ = Some(OccStep::new(&s, p[1]));
-                    if p.len() > 4 {
+                    frame32 = Some((&s.cpu.s * s.cpu.eigenvectors.columns(0, no)).map(|x| x as f32));
+                    if p.len() > 4 && !m.starts_with("occd") {
                         let (mut c, cen) = bond_orbitals(&s);
                         let at = s.cpu.orb_to_atom_lut.clone();
                         let m = DMatrix::from_fn(c.nrows(), no, |i, k| { let a = s.crd[at[i] as usize]; if (0..3).map(|d| (a[d] - cen[k][d]).powi(2)).sum::<f64>().sqrt() < p[4] { 1.0 } else { 0.0 } });
@@ -352,13 +402,31 @@ fn run(file: &str, mode: &str, steps: usize, dt: f64, k0: Option<&DMatrix<f64>>)
                 let h = s.cpu.hamiltonian_at(&n);
                 xo.short = p[2] == 1.0;
                 let g = xo.advance();
-                let (c, r) = if m.starts_with("occ32") {
+                let (c, r) = if m.starts_with("occd32") { // "occd32 <steps> <rcut> 0 <exact residuals> <L: 0 from guess, 1 carried>"
+                    let f = |m: &DMatrix<f64>| m.map(|x| x as f32);
+                    let l0 = if p[4] == 1.0 { xlam.as_mut().map(|x| f(&x.advance())) } else { None };
+                    let (c, l, r, off) = o.step_diag::<f32>(&f(&o.p), &f(&h), &f(&s.cpu.s), &f(&g), p[0] as usize, p[3] as usize, l0, p.get(5) == Some(&1.0), frame32.as_ref().filter(|_| p.get(7).is_some_and(|&k| k > 0.0 && step % k as usize == 0)));
+                    let l = l.map(|x| x as f64);
+                    match xlam.as_mut() { Some(x) => x.last = l, None => xlam = Some(XlOrbitals::new(&l)) }
+                    if p.get(6).is_some_and(|&k| k > 0.0 && step % k as usize == k as usize - 1) { // rotate the whole history so that L is diagonal again
+                        let q = nalgebra::SymmetricEigen::new(xlam.as_ref().unwrap().last.clone()).eigenvectors;
+                        for m in xo.h.iter_mut() { *m = &*m * &q; }
+                        turn = Some(q);
+                    }
+                    if step % 400 == 399 { eprintln!("   off-diagonal L at step {step}: {off:.1e} Ha"); }
+                    (c.map(|x| x as f64), r)
+                } else if m.starts_with("occ32") {
                     let f = |m: &DMatrix<f64>| m.map(|x| x as f32);
                     let (c, r) = o.step::<f32>(&f(&o.p), &f(&h), &f(&s.cpu.s), &f(&g), p[0] as usize, p.get(3) == Some(&1.0));
                     (c.map(|x| x as f64), r)
                 } else { o.step::<f64>(&o.p, &h, &s.cpu.s, &g, p[0] as usize, p.get(3) == Some(&1.0)) };
                 if !(r < 1.0) { out.dead = step; break; }
-                xo.last = c.clone(); if step > 5 { out.rot = out.rot.max(r); }
+                xo.last = c.clone(); if let Some(q) = turn.take() { xo.last = &c * q; }
+                if let Some(k) = p.get(7).filter(|&&k| k < 0.0 && m.starts_with("occd")) { if step % (-k) as usize == (-k) as usize - 1 { // every matrix of the history turned to the frame on its own
+                    let b = frame32.as_ref().unwrap().map(|x| x as f64);
+                    for h in xo.h.iter_mut().chain([&mut xo.last]) { let o = h.transpose() * &b; let t = (&o - o.transpose()) * 0.5; turned = turned.max(t.amax()); let y = &*h * &t; *h += &y + &y * &t * 0.5; }
+                    if step % 400 == 399 { eprintln!("   largest rotation removed so far {turned:.1e}"); }
+                } } if step > 5 { out.rot = out.rot.max(r); }
                 let mut u = DMatrix::zeros(s.cpu.n_orbs, s.cpu.n_orbs);
                 u.columns_mut(0, no).copy_from(&c);
                 let r = s.cpu.eval_carried_orbitals(&n, &h, &u, &s.rep).unwrap();
@@ -892,7 +960,7 @@ fn gpu_solid(file: &str, inner: usize, rp: f64, md: usize, check: bool, matrix_k
     let ms_diag = t.elapsed().as_secs_f64() * 1e3;
     let mut names: Vec<String> = Vec::new();
     for x in &s.sp { if !names.contains(x) { names.push(x.clone()); } }
-    let mut g = ShadowSolid::new(SparseBsr4Gpu::new(SparseBsr4Config::default()).unwrap(), &s.cpu, &s.rep, &names, ShadowSolidConfig { n_inner: inner, r_precond: rp, skin: 0.5 }).unwrap();
+    let mut g = ShadowSolid::new(SparseBsr4Gpu::new(SparseBsr4Config::default()).unwrap(), &s.cpu, &s.rep, &names, ShadowSolidConfig { n_inner: inner, n_exact: std::env::var("EXACT").map_or(2, |x| x.parse().unwrap()), r_precond: rp, skin: 0.5 }).unwrap();
     let mut x = s.crd.clone();
     let t = std::time::Instant::now();
     let (r, n, it) = g.settle(&x, &q0, 1e-5, 60).unwrap();
@@ -918,6 +986,7 @@ fn gpu_solid(file: &str, inner: usize, rp: f64, md: usize, check: bool, matrix_k
     let t = std::time::Instant::now();
     let k = g.charge_kernel(&x, &n).unwrap();
     eprintln!("[solid {file}] charge response: largest eigenvalue {:.1}, bond constants {:.2?}, misfit of the bond model (dipole, random probe) {:.2?} | {:.0} ms", k.lambda, k.bond, k.misfit, t.elapsed().as_secs_f64() * 1e3);
+    stop_rotation(&x, &mut v, &s.mass);
     let mut xl = XlCharges::new(na, &n, if matrix_kernel { Some(k.kernel) } else { None }).unwrap();
     g.restart_history().unwrap();
     let mut f = r.forces;
@@ -933,6 +1002,7 @@ fn gpu_solid(file: &str, inner: usize, rp: f64, md: usize, check: bool, matrix_k
         let r = g.step(&x, &n).unwrap_or_else(|e| panic!("step {step}: {e}"));
         rq = rq.max(xl.feed(|i| r.charges[i]).unwrap());
         r_last = r.charges; f = r.forces; rm = rm.max(r.residual);
+        if std::env::var_os("MD_TRACE").is_some() && step % 25 == 24 { eprintln!("  step {step}: residual {:.1e}, rms(q-n) so far {rq:.1e}", r.residual); }
         acc(&mut v, &f);
         et.push(r.energy + kinetic(&v, &s.mass));
     }
@@ -958,19 +1028,19 @@ fn gpu_solid(file: &str, inner: usize, rp: f64, md: usize, check: bool, matrix_k
 
 #[test]
 #[ignore = "uses the GPU for a few seconds"]
-fn gpu_solid_71() { gpu_solid("Si:6.2", 4, 4.0, 200, true, true); gpu_solid("C:4.1", 3, 2.6, 200, true, true); }
+fn gpu_solid_71() { gpu_solid("Si:6.2", 3, 4.0, 200, true, true); gpu_solid("C:4.1", 2, 2.6, 200, true, true); }
 
 #[test]
 #[ignore = "uses the GPU for ~10 s"]
-fn gpu_solid_279() { gpu_solid("Si:9.5", 4, 4.0, 200, true, true); }
+fn gpu_solid_279() { gpu_solid("Si:9.5", 3, 4.0, 200, true, true); }
 
 #[test]
 #[ignore = "uses the GPU for ~20 s; one CPU diagonalization ~13 s"]
-fn gpu_solid_849() { gpu_solid("Si:14.0", 4, 4.0, 60, false, true); }
+fn gpu_solid_849() { gpu_solid("Si:14.0", 3, 4.0, 60, false, true); }
 
 #[test]
 #[ignore = "uses the GPU for a few seconds"]
-fn gpu_solid_scalar_kernel() { gpu_solid("Si:6.2", 4, 4.0, 200, true, false); gpu_solid("Si:9.5", 4, 4.0, 200, true, false); }
+fn gpu_solid_scalar_kernel() { gpu_solid("Si:6.2", 3, 4.0, 200, true, false); gpu_solid("Si:9.5", 3, 4.0, 200, true, false); }
 
 /// Is the preconditioner made at the start geometry still good after 1 ps?
 #[test]
@@ -978,13 +1048,84 @@ fn gpu_solid_scalar_kernel() { gpu_solid("Si:6.2", 4, 4.0, 200, true, false); gp
 fn gpu_solid_long_si() { gpu_solid("Si:9.5", 4, 4.0, 2000, true, true); }
 #[test]
 #[ignore = "uses the GPU for ~15 s"]
-fn gpu_solid_long_c() { gpu_solid("C:6.0", 3, 2.6, 2000, true, true); }
+fn gpu_solid_long_si3() { gpu_solid("Si:9.5", 3, 4.0, 2000, true, true); }
+#[test]
+#[ignore = "uses the GPU for ~15 s"]
+fn gpu_solid_long_c() { gpu_solid("C:6.0", 2, 2.6, 2000, true, true); }
 /// Forces of the large crystal against f64 (two CPU diagonalizations; give it 4 threads).
 #[test]
 #[ignore = "uses the GPU for a few seconds; CPU reference ~30 s"]
-fn gpu_solid_849_check() { gpu_solid("Si:14.0", 4, 4.0, 4, true, true); }
+fn gpu_solid_849_check() { gpu_solid("Si:14.0", 3, 4.0, 4, true, true); }
 
 /// 1 fs step with hydrogen mass 4.
 #[test]
 #[ignore = "uses the GPU for ~15 s"]
-fn gpu_solid_1fs() { gpu_solid("Si:9.5@4", 4, 4.0, 1000, true, true); gpu_solid("C:6.0@4", 3, 2.6, 1000, true, true); }
+fn gpu_solid_1fs() { gpu_solid("Si:9.5@4", 3, 4.0, 1000, true, true); gpu_solid("C:6.0@4", 2, 2.6, 1000, true, true); }
+
+/// Fewer dense products in the occupied-only step: diagonal multipliers after the first residual, weights per orbital, carried L.
+#[test]
+#[ignore = "exploration, CPU, below a minute"]
+fn md_occupied_diag_si() { let a = "Si:6.2"; table(&[(a, "occ32 4 4 0 1", 800, 0.5), (a, "occd32 4 4 0 4 0", 800, 0.5), (a, "occd32 4 4 0 1 0", 800, 0.5), (a, "occd32 3 4 0 1 0", 800, 0.5), (a, "occd32 2 4 0 1 0", 800, 0.5), (a, "occd32 4 4 0 1 1", 800, 0.5), (a, "occd32 3 4 0 1 1", 800, 0.5)]); }
+#[test]
+#[ignore = "exploration, CPU, below a minute"]
+fn md_occupied_diag_c() { let b = "C:4.1"; table(&[(b, "occ32 3 2.6 0 1", 800, 0.5), (b, "occd32 3 2.6 0 1 0", 800, 0.5), (b, "occd32 2 2.6 0 1 0", 800, 0.5), (b, "occd32 1 2.6 0 1 0", 800, 0.5), (b, "occd32 3 2.6 0 1 1", 800, 0.5), (b, "occd32 2 2.6 0 1 1", 800, 0.5)]); }
+
+/// 1.5 ps: "occd32 <steps> <rcut> 0 <exact residuals> <carried L> <elementwise corrections> <rotate every> <k: frame tied to the start orbitals every k steps; -k: whole history turned to it every k steps>"
+#[test]
+#[ignore = "exploration, CPU, about a minute"]
+fn md_occupied_long_si() { let a = "Si:6.2"; table(&[(a, "occ32 4 4 0 1", 3000, 0.5), (a, "occd32 3 4 0 1 0 0 0 1", 3000, 0.5), (a, "occd32 3 4 0 1 0 1 0 1", 3000, 0.5)]); }
+#[test]
+#[ignore = "exploration, CPU, about a minute"]
+fn md_occupied_long_si2() { let a = "Si:6.2"; table(&[(a, "occd32 2 4 0 1 0 0 0 1", 3000, 0.5), (a, "occd32 4 4 0 1 0 0 0 1", 3000, 0.5)]); }
+#[test]
+#[ignore = "exploration, CPU, about a minute"]
+fn md_occupied_long_c() { let b = "C:4.1"; table(&[(b, "occ32 3 2.6 0 1", 3000, 0.5), (b, "occd32 2 2.6 0 1 0 0 0 1", 3000, 0.5), (b, "occd32 2 2.6 0 1 0 1 0 1", 3000, 0.5)]); }
+
+#[test]
+#[ignore = "exploration, CPU, about a minute"]
+fn md_frame_period_si() { let a = "Si:6.2"; table(&[(a, "occd32 3 4 0 1 0 1 0 -25", 3000, 0.5), (a, "occd32 3 4 0 1 0 1 0 -100", 3000, 0.5), (a, "occd32 3 4 0 1 0 1 0 -200", 3000, 0.5)]); }
+#[test]
+#[ignore = "exploration, CPU, about a minute"]
+fn md_frame_period_c() { let b = "C:4.1"; table(&[(b, "occd32 2 2.6 0 1 0 1 0 -100 norot", 3000, 0.5), (b, "occd32 2 2.6 0 1 0 1 0 -100", 3000, 0.5), (b, "occd32 2 2.6 0 1 0 1 0 -200", 3000, 0.5)]); }
+
+/// CPU, same crystal and settings as `gpu_solid_long_si`: does a failure there come from the method or from the GPU code?
+#[test]
+#[ignore = "exploration, CPU, about a minute"]
+fn md_occupied_279() { table(&[("Si:9.5", "occd32 3 4 0 1 0 1 0 -100 norot", 260, 0.5)]); }
+
+/// Response of the inner steps with a cut preconditioner: orbital i, error along each mode of P(H - e_i S) with eigenvalue x is multiplied by
+/// prod_k (1 - w_k x). Propagation needs 1 - this factor well above 0. `lo..hi` is the interval assumed by the weights, its lower end reduced by the margin.
+#[test]
+#[ignore = "exploration, CPU, below a minute"]
+fn precond_spectrum() {
+    for (f, cuts) in [("Si:6.2", [4.0, 5.0, 6.0, 0.0]), ("Si:9.5", [4.0, 5.0, 6.0, 0.0]), ("C:6.0", [2.6, 3.2, 4.0, 0.0])] {
+        let mut s = load(f);
+        s.cpu.update_geometry(&s.crd).unwrap();
+        let q = s.cpu.q0.clone(); s.cpu.set_charges(&q);
+        s.cpu.solve_scc(1, f64::INFINITY).unwrap();
+        let (n, no) = (s.cpu.n_orbs, s.cpu.n_occ);
+        let (h, e) = (s.cpu.hamiltonian_at(&q), s.cpu.eigenvalues.clone());
+        let v = s.cpu.eigenvectors.columns(no, n - no).into_owned();
+        for rc in cuts {
+            let o = OccStep::new(&s, rc);
+            let [mid, ec, et] = o.edge;
+            let line: Vec<String> = [0, no - 1].iter().map(|&i| {
+                // inside the virtual space: X = V a -> Vt S P (H - e S) V a = Vt S P S V (E_v - e) a, symmetrized
+                let g = v.transpose() * &s.cpu.s * &o.p * &s.cpu.s * &v;
+                let m = DMatrix::from_fn(n - no, n - no, |a, b| ((e[no + a] - e[i]) * (e[no + b] - e[i])).sqrt() * 0.5 * (g[(a, b)] + g[(b, a)]));
+                let x = nalgebra::SymmetricEigen::new(m).eigenvalues;
+                let (a, b) = ((ec - e[i]) / (ec - mid), (et - e[i]) / (et - mid)); let (lo, hi) = (a.min(b), a.max(b));
+                let worst = |nit: usize, mg: f64| { let (l, u) = (lo * (1.0 - mg), hi * if mg > 0.0 { 1.03 } else { 1.0 }); x.iter().fold((0.0f64, 0.0f64), |w, &x| {
+                    let p: f64 = (0..nit).map(|k| 1.0 - x / (0.5 * (l + u) - 0.5 * (u - l) * (std::f64::consts::PI * (k as f64 + 0.5) / nit as f64).cos())).product(); (w.0.min(p), w.1.max(p)) }) };
+                let t: Vec<String> = [(2, 0.0), (3, 0.0), (4, 0.0), (2, 0.28), (3, 0.28), (4, 0.28)].iter().map(|&(k, m)| { let w = worst(k, m); format!("{k}/{m}: {:+.2} {:+.2}", w.0, w.1) }).collect();
+                format!("e_{i}: true {:.2}..{:.2}, assumed {lo:.2}..{hi:.2}; factors steps/margin {}", x.min(), x.max(), t.join(", "))
+            }).collect();
+            eprintln!("[{f}] P cut {rc} A (gap {:.3} Ha)\n   {}", e[no] - e[no - 1], line.join("\n   "));
+        }
+    }
+}
+
+/// Failures of too cheap a step depend on size and show up only after hundreds of steps.
+#[test]
+#[ignore = "uses the GPU for ~40 s"]
+fn gpu_solid_849_long() { gpu_solid("Si:14.0", 3, 4.0, 450, false, true); }
