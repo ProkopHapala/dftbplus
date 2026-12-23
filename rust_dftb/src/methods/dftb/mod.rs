@@ -3,6 +3,7 @@ pub mod forces;
 pub mod gamma;
 pub mod gamma_spline;
 pub mod hamiltonian;
+pub mod hessian_dense;
 pub mod interpolation;
 pub mod rotation;
 pub mod sk_data;

@@ -17,6 +17,7 @@
 //! (`E_a` is shared across `x, y, z`).
 
 use crate::core::error::{DftbError, Result};
+use crate::core::symmetry::AtomSymmetry;
 use crate::methods::dftb::dftb_cpu::SystemContextStatic;
 use crate::methods::dftb::forces::{gamma_prime_full, RepulsiveSpline};
 use crate::methods::dftb::gamma::GammaTable;
@@ -1155,8 +1156,10 @@ pub struct ResolventHessianConfig {
     pub max_iter: usize,
     /// Host convergence poll cadence (iterations).
     pub check_every: usize,
-    /// Explicit geometry 2nd-derivative step `h` in Å (1e-4 Å analytic precision).
+    /// Step (Å) of the central difference of the ANALYTIC pair force giving the explicit 2nd derivative.
     pub h_explicit: f64,
+    /// Position tolerance (Å) for point-group detection; only inequivalent atoms are displaced. `0.0` disables it.
+    pub sym_tol: f64,
 }
 
 impl Default for ResolventHessianConfig {
@@ -1168,6 +1171,7 @@ impl Default for ResolventHessianConfig {
             max_iter: 256,
             check_every: 12,
             h_explicit: 1.0e-4,
+            sym_tol: 1.0e-4,
         }
     }
 }
@@ -1192,6 +1196,8 @@ pub struct ResolventHessianResult {
     pub worst_pole_res: f64,
     pub chi_asym_rel: f64,
     pub chi_max_col_sum: f64,
+    /// Number of symmetry-inequivalent atoms actually displaced.
+    pub n_displaced: usize,
 }
 
 /// Compute the COMPLETE `3N × 3N` Full-SCC DFTB Hessian end-to-end on GPU using
@@ -1224,89 +1230,32 @@ pub fn compute_full_scc_resolvent_hessian(
     let t_total = Instant::now();
     let n_atom = coords.len();
     let dim = 3 * n_atom;
-    let nblock = h_scc_bsr.col_idx.len();
     let n_pad = n_atom * BS;
-    let n_species = ctx.n_species;
 
-    // ── 1. Analytic SK derivatives on M_HS ONCE (dHv0_x/y/z, dS_x/y/z) ──
-    let t_setup = Instant::now();
-    let mut dhv0_x = vec![0.0f32; nblock * BS2];
-    let mut dhv0_y = vec![0.0f32; nblock * BS2];
-    let mut dhv0_z = vec![0.0f32; nblock * BS2];
-    let mut ds_x = vec![0.0f32; nblock * BS2];
-    let mut ds_y = vec![0.0f32; nblock * BS2];
-    let mut ds_z = vec![0.0f32; nblock * BS2];
-
-    let mut h_blk = vec![0.0f64; BS2];
-    let mut s_blk = vec![0.0f64; BS2];
-    let mut dhx_b = vec![0.0f64; BS2];
-    let mut dhy_b = vec![0.0f64; BS2];
-    let mut dhz_b = vec![0.0f64; BS2];
-    let mut dsx_b = vec![0.0f64; BS2];
-    let mut dsy_b = vec![0.0f64; BS2];
-    let mut dsz_b = vec![0.0f64; BS2];
-
-    for i in 0..n_atom {
-        let ni = ctx.atom_n_orb[i] as usize;
-        let si = ctx.atom_species[i] as usize;
-        for b in h_scc_bsr.row_ptr[i] as usize..h_scc_bsr.row_ptr[i + 1] as usize {
-            let j = h_scc_bsr.col_idx[b] as usize;
-            if j == i {
-                continue;
-            }
-            let nj = ctx.atom_n_orb[j] as usize;
-            let sj = ctx.atom_species[j] as usize;
-            let vec_bohr = [
-                (coords[j][0] - coords[i][0]) * ANG2BOHR,
-                (coords[j][1] - coords[i][1]) * ANG2BOHR,
-                (coords[j][2] - coords[i][2]) * ANG2BOHR,
-            ];
-            let r_bohr = (vec_bohr[0].powi(2) + vec_bohr[1].powi(2) + vec_bohr[2].powi(2)).sqrt();
-            let tab_fwd = ctx.pair_lut[si * n_species + sj]
-                .map(|idx| &ctx.pair_tables[idx])
-                .ok_or_else(|| DftbError::InvalidInput(format!("missing SK fwd ({si},{sj})")))?;
-            let tab_rev = ctx.pair_lut[sj * n_species + si]
-                .map(|idx| &ctx.pair_tables[idx])
-                .ok_or_else(|| DftbError::InvalidInput(format!("missing SK rev ({sj},{si})")))?;
-            let dc = DirectionCosines::from_vec(vec_bohr)?;
-            let sz = ni * nj;
-            Rotation::rotate_block_with_derivs_into(
-                tab_fwd,
-                tab_rev,
-                &ctx.species_ang[si],
-                &ctx.species_ang[sj],
-                r_bohr,
-                dc,
-                &mut h_blk[..sz],
-                &mut s_blk[..sz],
-                &mut dhx_b[..sz],
-                &mut dhy_b[..sz],
-                &mut dhz_b[..sz],
-                &mut dsx_b[..sz],
-                &mut dsy_b[..sz],
-                &mut dsz_b[..sz],
-            )?;
-            let avg_v = 0.5 * (v0[i] + v0[j]);
-            let base = b * BS2;
-            // rotate_block layout: row = c (0..nj), col = r (0..ni) -> index c*ni + r.
-            // BSR4 block (i, j): row = r (0..ni), col = c (0..nj) -> index r*4 + c.
-            for r in 0..ni {
-                for c in 0..nj {
-                    let k = c * ni + r;
-                    let idx = base + r * BS + c;
-                    let sx = dsx_b[k] * ANG2BOHR;
-                    let sy = dsy_b[k] * ANG2BOHR;
-                    let szv = dsz_b[k] * ANG2BOHR;
-                    ds_x[idx] = sx as f32;
-                    ds_y[idx] = sy as f32;
-                    ds_z[idx] = szv as f32;
-                    dhv0_x[idx] = (dhx_b[k] * ANG2BOHR + avg_v * sx) as f32;
-                    dhv0_y[idx] = (dhy_b[k] * ANG2BOHR + avg_v * sy) as f32;
-                    dhv0_z[idx] = (dhz_b[k] * ANG2BOHR + avg_v * szv) as f32;
-                }
-            }
+    // Refuse a contour that cannot resolve the gap instead of returning a silently wrong Hessian.
+    if cfg.kt == 0.0 {
+        let quad_err = |np: usize| contour_response_error(&mobius_contour_poles(e_min, mu, gap, np), e_min, mu - 0.5 * gap, mu + 0.5 * gap, mu + 2.0);
+        let err = quad_err(cfg.n_poles);
+        if err > MAX_CONTOUR_RESPONSE_ERR {
+            let need = (cfg.n_poles + 1..=96).find(|&np| quad_err(np) <= MAX_CONTOUR_RESPONSE_ERR);
+            return Err(DftbError::InvalidInput(format!(
+                "resolvent Hessian: {} contour poles give occ-virt response error {err:.2e} > {MAX_CONTOUR_RESPONSE_ERR:.0e} at gap={:.3} eV (e_min={e_min:.4} mu={mu:.4} Ha). {}",
+                cfg.n_poles, gap * 27.2114,
+                match need { Some(np) => format!("Use n_poles >= {np}, or the dense Hessian."), None => "No pole count <= 96 suffices: use the dense Hessian or kT > 0.".to_string() }
+            )));
         }
     }
+
+    // ── 1+2. SK derivatives and explicit 2nd-derivative terms (f64, shared with hessian_dense.rs) ──
+    let to_f64 = |v: &[f32]| -> Vec<f64> { v.iter().map(|&x| x as f64).collect() };
+    let to_f32 = |v: &[f64]| -> Vec<f32> { v.iter().map(|&x| x as f32).collect() };
+    let HessianGeometryTerms { dhv0, ds, mut hess_fixv, mut m_mat, g_mat, setup_derivs_ms, explicit_hess_ms } =
+        hessian_geometry_terms(
+            ctx, gamma_tbl, repulsive, coords, &h_scc_bsr.row_ptr, &h_scc_bsr.col_idx,
+            &to_f64(&d0_bsr.values), &to_f64(&w0_bsr.values), dq0, v0, cfg.h_explicit,
+        )?;
+    let [dhv0_x, dhv0_y, dhv0_z] = dhv0.map(|v| to_f32(&v));
+    let [ds_x, ds_y, ds_z] = ds.map(|v| to_f32(&v));
 
     let h_dev = GpuBsrMatrix::from_host(gpu, h_scc_bsr)?;
     let s_dev = GpuBsrMatrix::from_host(gpu, s_bsr)?;
@@ -1316,149 +1265,6 @@ pub fn compute_full_scc_resolvent_hessian(
     let dsx_dev = gpu.buf_f32(&ds_x)?;
     let dsy_dev = gpu.buf_f32(&ds_y)?;
     let dsz_dev = gpu.buf_f32(&ds_z)?;
-    let setup_derivs_ms = t_setup.elapsed().as_secs_f64() * 1e3;
-
-    // ── 2. Explicit 2nd derivative Phi_explicit + G + M_ds (incident O(N*deg) + O(N^2) Coulomb) ──
-    let t_expl = Instant::now();
-    let mut hess_fixv = vec![0.0f64; dim * dim];
-    let mut m_mat = vec![0.0f64; n_atom * dim];
-    let mut g_mat = vec![0.0f64; n_atom * dim];
-    let h_ex = cfg.h_explicit;
-    let inv2h = 0.5 / h_ex;
-
-    // Helper: evaluate incident electronic + repulsive pair force on atom `a` from neighbor `j`
-    let mut pair_force_a = |a: usize, j: usize, ra: [f64; 3], rj: [f64; 3], b_idx: usize| -> Result<[f64; 3]> {
-        let ni = ctx.atom_n_orb[a] as usize;
-        let nj = ctx.atom_n_orb[j] as usize;
-        let si = ctx.atom_species[a] as usize;
-        let sj = ctx.atom_species[j] as usize;
-        let dx = rj[0] - ra[0];
-        let dy = rj[1] - ra[1];
-        let dz = rj[2] - ra[2];
-        let r_ang = (dx * dx + dy * dy + dz * dz).sqrt();
-        let r_bohr = r_ang * ANG2BOHR;
-        let vec_bohr = [dx * ANG2BOHR, dy * ANG2BOHR, dz * ANG2BOHR];
-        let tab_fwd = ctx.pair_lut[si * n_species + sj].map(|idx| &ctx.pair_tables[idx]).unwrap();
-        let tab_rev = ctx.pair_lut[sj * n_species + si].map(|idx| &ctx.pair_tables[idx]).unwrap();
-        let dc = DirectionCosines::from_vec(vec_bohr)?;
-        let sz = ni * nj;
-        Rotation::rotate_block_with_derivs_into(
-            tab_fwd, tab_rev, &ctx.species_ang[si], &ctx.species_ang[sj],
-            r_bohr, dc,
-            &mut h_blk[..sz], &mut s_blk[..sz],
-            &mut dhx_b[..sz], &mut dhy_b[..sz], &mut dhz_b[..sz],
-            &mut dsx_b[..sz], &mut dsy_b[..sz], &mut dsz_b[..sz],
-        )?;
-        let avg_v = 0.5 * (v0[a] + v0[j]);
-        let base = b_idx * BS2;
-        let mut f = [0.0f64; 3];
-        for r in 0..ni {
-            for c in 0..nj {
-                let k = c * ni + r;
-                let dm = d0_bsr.values[base + r * BS + c] as f64;
-                let edm = w0_bsr.values[base + r * BS + c] as f64;
-                let d_s_coef = avg_v * dm - edm;
-                f[0] += dm * dhx_b[k] + d_s_coef * dsx_b[k];
-                f[1] += dm * dhy_b[k] + d_s_coef * dsy_b[k];
-                f[2] += dm * dhz_b[k] + d_s_coef * dsz_b[k];
-            }
-        }
-        let scale = 2.0 * ANG2BOHR;
-        f[0] *= scale;
-        f[1] *= scale;
-        f[2] *= scale;
-        // Repulsive pair force on atom a
-        if let Some(sp) = repulsive[si * n_species + sj].as_ref().or(repulsive[sj * n_species + si].as_ref()) {
-            let (_e, de_bohr) = sp.eval(r_bohr);
-            if de_bohr != 0.0 {
-                let fac = de_bohr * ANG2BOHR / r_ang;
-                f[0] += fac * dx;
-                f[1] += fac * dy;
-                f[2] += fac * dz;
-            }
-        }
-        Ok(f)
-    };
-
-    for a in 0..n_atom {
-        let sa = ctx.atom_species[a];
-        let u_a = gamma_tbl.u(sa);
-        for dir in 0..3 {
-            let col = 3 * a + dir;
-            let mut ra_p = coords[a];
-            let mut ra_m = coords[a];
-            ra_p[dir] += h_ex;
-            ra_m[dir] -= h_ex;
-
-            // (a) Incident SK + repulsive explicit 2nd derivatives & M_ds
-            let ds_arr = match dir {
-                0 => &ds_x,
-                1 => &ds_y,
-                _ => &ds_z,
-            };
-            let mut m_ds_a = 0.0f64;
-            for b in h_scc_bsr.row_ptr[a] as usize..h_scc_bsr.row_ptr[a + 1] as usize {
-                let j = h_scc_bsr.col_idx[b] as usize;
-                if j == a {
-                    continue;
-                }
-                let fp = pair_force_a(a, j, ra_p, coords[j], b)?;
-                let fm = pair_force_a(a, j, ra_m, coords[j], b)?;
-                for nu in 0..3 {
-                    let h_val = -(fp[nu] - fm[nu]) * inv2h;
-                    hess_fixv[(3 * a + nu) * dim + col] += h_val;
-                    hess_fixv[(3 * j + nu) * dim + col] -= h_val;
-                }
-                // M_ds[j, col] = sum_{r,c} D0[a,j,r,c] * (-dS_dir[a,j,r,c])
-                let base = b * BS2;
-                let mut tr_j = 0.0f64;
-                for k in 0..BS2 {
-                    tr_j += (d0_bsr.values[base + k] as f64) * (-(ds_arr[base + k] as f64));
-                }
-                m_mat[j * dim + col] += tr_j;
-                m_ds_a += tr_j;
-            }
-            m_mat[a * dim + col] += m_ds_a;
-
-            // (b) Exact long-range Coulomb DC explicit 2nd derivatives & G[B, col]
-            for j in 0..n_atom {
-                if j == a {
-                    continue;
-                }
-                let u_j = gamma_tbl.u(ctx.atom_species[j]);
-                let dx = coords[a][0] - coords[j][0];
-                let dy = coords[a][1] - coords[j][1];
-                let dz = coords[a][2] - coords[j][2];
-                let r_ang = (dx * dx + dy * dy + dz * dz).sqrt();
-                let r_bohr = r_ang * ANG2BOHR;
-                let gp = gamma_prime_full(r_bohr, u_a, u_j);
-                let dvec = [dx, dy, dz][dir];
-                let dgam = gp * ANG2BOHR * dvec / r_ang;
-                g_mat[j * dim + col] += dgam * dq0[a];
-                g_mat[a * dim + col] += dgam * dq0[j];
-
-                // Explicit DC force on atom a from atom j at ra_p and ra_m:
-                // F_a = -dq_a * dq_j * gamma_prime(r_bohr) / r_bohr * (ra - rj) * ANG2BOHR^2
-                let dc_force_a = |ra: [f64; 3]| -> [f64; 3] {
-                    let vx = ra[0] - coords[j][0];
-                    let vy = ra[1] - coords[j][1];
-                    let vz = ra[2] - coords[j][2];
-                    let rb = (vx * vx + vy * vy + vz * vz).sqrt() * ANG2BOHR;
-                    let gpr = gamma_prime_full(rb, u_a, u_j);
-                    let c = -dq0[a] * dq0[j] * gpr / rb * ANG2BOHR * ANG2BOHR;
-                    [c * vx, c * vy, c * vz]
-                };
-                let fp = dc_force_a(ra_p);
-                let fm = dc_force_a(ra_m);
-                for nu in 0..3 {
-                    let h_val = -(fp[nu] - fm[nu]) * inv2h;
-                    hess_fixv[(3 * a + nu) * dim + col] += h_val;
-                    hess_fixv[(3 * j + nu) * dim + col] -= h_val;
-                }
-            }
-        }
-    }
-    let explicit_hess_ms = t_expl.elapsed().as_secs_f64() * 1e3;
 
     // ── 3. Batched GPU Multi-Pole (P_BATCH=4) + Fused Contraction Contour-Resolvent ──
     let t_gpu = Instant::now();
@@ -1471,9 +1277,12 @@ pub fn compute_full_scc_resolvent_hessian(
     let max_m = p_chunk_max * R_TILE_W;
     let mut solver = ResolventSolver::new(gpu, h_scc_bsr, max_m)?;
 
+    // Only symmetry-inequivalent atoms are displaced; the rest follow by rotation (symmetry.rs).
+    let sym = AtomSymmetry::detect(coords, &ctx.atom_species, dq0, cfg.sym_tol)?;
+    let is_h1 = |a: &usize| ctx.atom_n_orb[*a] == 1;
     // Partition atoms by orbital count so batches pack tightly (3 heavy -> 60 cols; 12 H -> 60 cols!)
-    let heavy_atoms: Vec<usize> = (0..n_atom).filter(|&a| ctx.atom_n_orb[a] == 4).collect();
-    let light_atoms: Vec<usize> = (0..n_atom).filter(|&a| ctx.atom_n_orb[a] == 1).collect();
+    let heavy_atoms: Vec<usize> = sym.unique.iter().copied().filter(|a| !is_h1(a)).collect();
+    let light_atoms: Vec<usize> = sym.unique.iter().copied().filter(is_h1).collect();
     let mut batches: Vec<(usize, Vec<usize>)> = Vec::new();
     for chunk in heavy_atoms.chunks(3) {
         batches.push((4, chunk.to_vec()));
@@ -1483,6 +1292,8 @@ pub fn compute_full_scc_resolvent_hessian(
     }
 
     let mut chi_mat = vec![0.0f64; n_atom * n_atom];
+    let mut phi_resp = vec![0.0f64; dim * dim];
+    let mut m_resp = vec![0.0f64; n_atom * dim];
     let mut total_cocg_iters = 0usize;
     let mut worst_pole_res = 0.0f64;
 
@@ -1546,7 +1357,7 @@ pub fn compute_full_scc_resolvent_hessian(
         solver.zero_hess_mull_slots(n_cols)?;
 
         // Solve up to 4 adjacent poles simultaneously & fuse (chi + x,y,z + 4 poles) into ONE contraction!
-        for pole_chunk in poles.chunks(p_chunk_max) {
+        for (ic, pole_chunk) in poles.chunks(p_chunk_max).enumerate() {
             let st = solver.solve_multi_pole_device_rhs(
                 &h_dev,
                 &s_dev,
@@ -1556,6 +1367,12 @@ pub fn compute_full_scc_resolvent_hessian(
                 cfg.max_iter,
                 cfg.check_every,
             )?;
+            if !st.converged {
+                return Err(DftbError::SccNotConverged(format!(
+                    "resolvent PCOCG: atoms {atoms:?} poles {}..{} stopped at rel. residual {:.2e} > 2*tol={:.1e} after {} iterations (max_iter={}, gap={:.3} eV, kT={})",
+                    ic * p_chunk_max, ic * p_chunk_max + pole_chunk.len(), st.max_rel_res, 2.0 * cfg.cocg_tol, st.iters, cfg.max_iter, gap * 27.2114, cfg.kt
+                )));
+            }
             total_cocg_iters += st.iters;
             worst_pole_res = worst_pole_res.max(st.max_rel_res);
 
@@ -1588,18 +1405,363 @@ pub fn compute_full_scc_resolvent_hessian(
                 let col = 3 * a + dir;
                 let slot = ai * 3 + dir;
                 for row in 0..dim {
-                    hess_fixv[row * dim + col] += phi_slice[slot * dim + row] as f64;
+                    phi_resp[row * dim + col] = phi_slice[slot * dim + row] as f64;
                 }
                 for b in 0..n_atom {
-                    m_mat[b * dim + col] += m_slice[slot * n_atom + b] as f64;
+                    m_resp[b * dim + col] = m_slice[slot * n_atom + b] as f64;
                 }
             }
         }
     }
+    sym.expand_columns(&mut phi_resp, &mut m_resp, &mut chi_mat);
+    for (h, p) in hess_fixv.iter_mut().zip(&phi_resp) { *h += p; }
+    for (m, r) in m_mat.iter_mut().zip(&m_resp) { *m += r; }
     let gpu_resolvent_ms = t_gpu.elapsed().as_secs_f64() * 1e3;
 
-    // ── 4. Exact f64 Schur-Complement SCC Screening (with exact Canonical δμ when DOS(μ) > 0!) ──
+    // ── 4. f64 Schur-complement SCC screening (shared with hessian_dense.rs) ──
     let t_schur = Instant::now();
+    let ScreenedHessian { hess_scc, dq_scc, chi_asym_rel, chi_max_col_sum } =
+        schur_screen_hessian(n_atom, &chi_mat, gamma0, &m_mat, &g_mat, &mut hess_fixv, cfg.kt > 0.0)?;
+    let schur_solve_ms = t_schur.elapsed().as_secs_f64() * 1e3;
+    let total_ms = t_total.elapsed().as_secs_f64() * 1e3;
+
+    Ok(ResolventHessianResult {
+        hess_scc,
+        hess_fixv,
+        chi: chi_mat,
+        dq_scc,
+        setup_derivs_ms,
+        explicit_hess_ms,
+        gpu_resolvent_ms,
+        schur_solve_ms,
+        total_ms,
+        total_cocg_iters,
+        worst_pole_res,
+        chi_asym_rel,
+        chi_max_col_sum,
+        n_displaced: sym.unique.len(),
+    })
+}
+
+/// Largest accepted relative quadrature error of the occ–virt response kernel `1/(ε_i − ε_a)`.
+/// Worst case over the spectrum; measured dK errors are ~2× smaller.
+const MAX_CONTOUR_RESPONSE_ERR: f64 = 5e-3;
+
+/// Worst relative error of `Σ_p Re[w_p /((z_p−ε_i)(z_p−ε_a))]` against `1/(ε_i−ε_a)`
+/// for `ε_i ∈ [e_min, e_homo]`, `ε_a ∈ [e_lumo, e_max]`. Scalar, O(64²·N_p), f64.
+pub fn contour_response_error(poles: &[ContourPole], e_min: f64, e_homo: f64, e_lumo: f64, e_max: f64) -> f64 {
+    const N: usize = 64;
+    let grid = |a: f64, b: f64, k: usize| a + (b - a) * (k as f64) / ((N - 1) as f64);
+    let mut worst = 0.0f64;
+    for i in 0..N {
+        let ei = grid(e_min, e_homo, i);
+        for k in 0..N {
+            let ea = grid(e_lumo, e_max, k);
+            let mut s = 0.0;
+            for p in poles {
+                // 1/((z-ei)(z-ea)) = conj(d)/|d|^2,  d = (z-ei)(z-ea)
+                let (x, y) = (p.z_re - ei, p.z_re - ea);
+                let (dr, di) = (x * y - p.z_im * p.z_im, p.z_im * (x + y));
+                s += (p.w_re * dr + p.w_im * di) / (dr * dr + di * di);
+            }
+            worst = worst.max((s * (ei - ea) - 1.0).abs());
+        }
+    }
+    worst
+}
+
+/// Geometry-only pieces of the SCC Hessian at frozen density: SK derivatives and explicit terms.
+pub struct HessianGeometryTerms {
+    /// `d(H0 + ½(V_i+V_j)S)/d(r_j − r_i)` and `dS/d(r_j − r_i)` per BSR block (Ha/Å), directions x,y,z.
+    pub dhv0: [Vec<f64>; 3],
+    pub ds: [Vec<f64>; 3],
+    /// Explicit second derivative `3N×3N` (fixed D, W, V, Δq), Ha/Å².
+    pub hess_fixv: Vec<f64>,
+    /// Explicit part of `∂q_B/∂R` (`N×3N`) from `dS` at fixed D.
+    pub m_mat: Vec<f64>,
+    /// `Σ_C (∂γ_BC/∂R) Δq_C` (`N×3N`).
+    pub g_mat: Vec<f64>,
+    pub setup_derivs_ms: f64,
+    pub explicit_hess_ms: f64,
+}
+
+/// SK derivatives (analytic) and the explicit second-derivative terms. The only numerical derivative
+/// is a central difference (`h_explicit`) of the ANALYTIC f64 pair force, i.e. the second derivative
+/// of the SK/repulsive splines; no electronic quantity is differentiated numerically.
+/// `d0`, `w0` are the spin-summed density and energy-weighted density as `16·nblock` row-major 4×4 blocks.
+#[allow(clippy::too_many_arguments)]
+pub fn hessian_geometry_terms(
+    ctx: &SystemContextStatic,
+    gamma_tbl: &GammaTable,
+    repulsive: &[Option<RepulsiveSpline>],
+    coords: &[[f64; 3]],
+    row_ptr: &[u32],
+    col_idx: &[u32],
+    d0: &[f64],
+    w0: &[f64],
+    dq0: &[f64],
+    v0: &[f64],
+    h_explicit: f64,
+) -> Result<HessianGeometryTerms> {
+    let n_atom = coords.len();
+    let dim = 3 * n_atom;
+    let nblock = col_idx.len();
+    let n_species = ctx.n_species;
+
+    // ── 1. Analytic SK derivatives on M_HS ONCE (dHv0_x/y/z, dS_x/y/z) ──
+    let t_setup = Instant::now();
+    let mut dhv0_x = vec![0.0f64; nblock * BS2];
+    let mut dhv0_y = vec![0.0f64; nblock * BS2];
+    let mut dhv0_z = vec![0.0f64; nblock * BS2];
+    let mut ds_x = vec![0.0f64; nblock * BS2];
+    let mut ds_y = vec![0.0f64; nblock * BS2];
+    let mut ds_z = vec![0.0f64; nblock * BS2];
+
+    let mut h_blk = vec![0.0f64; BS2];
+    let mut s_blk = vec![0.0f64; BS2];
+    let mut dhx_b = vec![0.0f64; BS2];
+    let mut dhy_b = vec![0.0f64; BS2];
+    let mut dhz_b = vec![0.0f64; BS2];
+    let mut dsx_b = vec![0.0f64; BS2];
+    let mut dsy_b = vec![0.0f64; BS2];
+    let mut dsz_b = vec![0.0f64; BS2];
+
+    for i in 0..n_atom {
+        let ni = ctx.atom_n_orb[i] as usize;
+        let si = ctx.atom_species[i] as usize;
+        for b in row_ptr[i] as usize..row_ptr[i + 1] as usize {
+            let j = col_idx[b] as usize;
+            if j == i {
+                continue;
+            }
+            let nj = ctx.atom_n_orb[j] as usize;
+            let sj = ctx.atom_species[j] as usize;
+            let vec_bohr = [
+                (coords[j][0] - coords[i][0]) * ANG2BOHR,
+                (coords[j][1] - coords[i][1]) * ANG2BOHR,
+                (coords[j][2] - coords[i][2]) * ANG2BOHR,
+            ];
+            let r_bohr = (vec_bohr[0].powi(2) + vec_bohr[1].powi(2) + vec_bohr[2].powi(2)).sqrt();
+            let tab_fwd = ctx.pair_lut[si * n_species + sj]
+                .map(|idx| &ctx.pair_tables[idx])
+                .ok_or_else(|| DftbError::InvalidInput(format!("missing SK fwd ({si},{sj})")))?;
+            let tab_rev = ctx.pair_lut[sj * n_species + si]
+                .map(|idx| &ctx.pair_tables[idx])
+                .ok_or_else(|| DftbError::InvalidInput(format!("missing SK rev ({sj},{si})")))?;
+            let dc = DirectionCosines::from_vec(vec_bohr)?;
+            let sz = ni * nj;
+            Rotation::rotate_block_with_derivs_into(
+                tab_fwd,
+                tab_rev,
+                &ctx.species_ang[si],
+                &ctx.species_ang[sj],
+                r_bohr,
+                dc,
+                &mut h_blk[..sz],
+                &mut s_blk[..sz],
+                &mut dhx_b[..sz],
+                &mut dhy_b[..sz],
+                &mut dhz_b[..sz],
+                &mut dsx_b[..sz],
+                &mut dsy_b[..sz],
+                &mut dsz_b[..sz],
+            )?;
+            let avg_v = 0.5 * (v0[i] + v0[j]);
+            let base = b * BS2;
+            // rotate_block layout: row = c (0..nj), col = r (0..ni) -> index c*ni + r.
+            // BSR4 block (i, j): row = r (0..ni), col = c (0..nj) -> index r*4 + c.
+            for r in 0..ni {
+                for c in 0..nj {
+                    let k = c * ni + r;
+                    let idx = base + r * BS + c;
+                    let sx = dsx_b[k] * ANG2BOHR;
+                    let sy = dsy_b[k] * ANG2BOHR;
+                    let szv = dsz_b[k] * ANG2BOHR;
+                    ds_x[idx] = sx;
+                    ds_y[idx] = sy;
+                    ds_z[idx] = szv;
+                    dhv0_x[idx] = dhx_b[k] * ANG2BOHR + avg_v * sx;
+                    dhv0_y[idx] = dhy_b[k] * ANG2BOHR + avg_v * sy;
+                    dhv0_z[idx] = dhz_b[k] * ANG2BOHR + avg_v * szv;
+                }
+            }
+        }
+    }
+    let setup_derivs_ms = t_setup.elapsed().as_secs_f64() * 1e3;
+
+    // ── 2. Explicit 2nd derivative Phi_explicit + G + M_ds (incident O(N*deg) + O(N^2) Coulomb) ──
+    let t_expl = Instant::now();
+    let mut hess_fixv = vec![0.0f64; dim * dim];
+    let mut m_mat = vec![0.0f64; n_atom * dim];
+    let mut g_mat = vec![0.0f64; n_atom * dim];
+    let h_ex = h_explicit;
+    let inv2h = 0.5 / h_ex;
+
+    // Helper: evaluate incident electronic + repulsive pair force on atom `a` from neighbor `j`
+    let mut pair_force_a = |a: usize, j: usize, ra: [f64; 3], rj: [f64; 3], b_idx: usize| -> Result<[f64; 3]> {
+        let ni = ctx.atom_n_orb[a] as usize;
+        let nj = ctx.atom_n_orb[j] as usize;
+        let si = ctx.atom_species[a] as usize;
+        let sj = ctx.atom_species[j] as usize;
+        let dx = rj[0] - ra[0];
+        let dy = rj[1] - ra[1];
+        let dz = rj[2] - ra[2];
+        let r_ang = (dx * dx + dy * dy + dz * dz).sqrt();
+        let r_bohr = r_ang * ANG2BOHR;
+        let vec_bohr = [dx * ANG2BOHR, dy * ANG2BOHR, dz * ANG2BOHR];
+        let tab_fwd = ctx.pair_lut[si * n_species + sj].map(|idx| &ctx.pair_tables[idx]).unwrap();
+        let tab_rev = ctx.pair_lut[sj * n_species + si].map(|idx| &ctx.pair_tables[idx]).unwrap();
+        let dc = DirectionCosines::from_vec(vec_bohr)?;
+        let sz = ni * nj;
+        Rotation::rotate_block_with_derivs_into(
+            tab_fwd, tab_rev, &ctx.species_ang[si], &ctx.species_ang[sj],
+            r_bohr, dc,
+            &mut h_blk[..sz], &mut s_blk[..sz],
+            &mut dhx_b[..sz], &mut dhy_b[..sz], &mut dhz_b[..sz],
+            &mut dsx_b[..sz], &mut dsy_b[..sz], &mut dsz_b[..sz],
+        )?;
+        let avg_v = 0.5 * (v0[a] + v0[j]);
+        let base = b_idx * BS2;
+        let mut f = [0.0f64; 3];
+        for r in 0..ni {
+            for c in 0..nj {
+                let k = c * ni + r;
+                let dm = d0[base + r * BS + c];
+                let edm = w0[base + r * BS + c];
+                let d_s_coef = avg_v * dm - edm;
+                f[0] += dm * dhx_b[k] + d_s_coef * dsx_b[k];
+                f[1] += dm * dhy_b[k] + d_s_coef * dsy_b[k];
+                f[2] += dm * dhz_b[k] + d_s_coef * dsz_b[k];
+            }
+        }
+        let scale = 2.0 * ANG2BOHR;
+        f[0] *= scale;
+        f[1] *= scale;
+        f[2] *= scale;
+        // Repulsive pair force on atom a
+        if let Some(sp) = repulsive[si * n_species + sj].as_ref().or(repulsive[sj * n_species + si].as_ref()) {
+            let (_e, de_bohr) = sp.eval(r_bohr);
+            if de_bohr != 0.0 {
+                let fac = de_bohr * ANG2BOHR / r_ang;
+                f[0] += fac * dx;
+                f[1] += fac * dy;
+                f[2] += fac * dz;
+            }
+        }
+        Ok(f)
+    };
+
+    for a in 0..n_atom {
+        let sa = ctx.atom_species[a];
+        let u_a = gamma_tbl.u(sa);
+        for dir in 0..3 {
+            let col = 3 * a + dir;
+            let mut ra_p = coords[a];
+            let mut ra_m = coords[a];
+            ra_p[dir] += h_ex;
+            ra_m[dir] -= h_ex;
+
+            // (a) Incident SK + repulsive explicit 2nd derivatives & M_ds
+            let ds_arr = match dir {
+                0 => &ds_x,
+                1 => &ds_y,
+                _ => &ds_z,
+            };
+            let mut m_ds_a = 0.0f64;
+            for b in row_ptr[a] as usize..row_ptr[a + 1] as usize {
+                let j = col_idx[b] as usize;
+                if j == a {
+                    continue;
+                }
+                let fp = pair_force_a(a, j, ra_p, coords[j], b)?;
+                let fm = pair_force_a(a, j, ra_m, coords[j], b)?;
+                for nu in 0..3 {
+                    let h_val = -(fp[nu] - fm[nu]) * inv2h;
+                    hess_fixv[(3 * a + nu) * dim + col] += h_val;
+                    hess_fixv[(3 * j + nu) * dim + col] -= h_val;
+                }
+                // M_ds[j, col] = sum_{r,c} D0[a,j,r,c] * (-dS_dir[a,j,r,c])
+                let base = b * BS2;
+                let mut tr_j = 0.0f64;
+                for k in 0..BS2 {
+                    tr_j -= d0[base + k] * ds_arr[base + k];
+                }
+                m_mat[j * dim + col] += tr_j;
+                m_ds_a += tr_j;
+            }
+            m_mat[a * dim + col] += m_ds_a;
+
+            // (b) Exact long-range Coulomb DC explicit 2nd derivatives & G[B, col]
+            for j in 0..n_atom {
+                if j == a {
+                    continue;
+                }
+                let u_j = gamma_tbl.u(ctx.atom_species[j]);
+                let dx = coords[a][0] - coords[j][0];
+                let dy = coords[a][1] - coords[j][1];
+                let dz = coords[a][2] - coords[j][2];
+                let r_ang = (dx * dx + dy * dy + dz * dz).sqrt();
+                let r_bohr = r_ang * ANG2BOHR;
+                let gp = gamma_prime_full(r_bohr, u_a, u_j);
+                let dvec = [dx, dy, dz][dir];
+                let dgam = gp * ANG2BOHR * dvec / r_ang;
+                g_mat[j * dim + col] += dgam * dq0[a];
+                g_mat[a * dim + col] += dgam * dq0[j];
+
+                // Explicit DC force on atom a from atom j at ra_p and ra_m:
+                // F_a = -dq_a * dq_j * gamma_prime(r_bohr) / r_bohr * (ra - rj) * ANG2BOHR^2
+                let dc_force_a = |ra: [f64; 3]| -> [f64; 3] {
+                    let vx = ra[0] - coords[j][0];
+                    let vy = ra[1] - coords[j][1];
+                    let vz = ra[2] - coords[j][2];
+                    let rb = (vx * vx + vy * vy + vz * vz).sqrt() * ANG2BOHR;
+                    let gpr = gamma_prime_full(rb, u_a, u_j);
+                    let c = -dq0[a] * dq0[j] * gpr / rb * ANG2BOHR * ANG2BOHR;
+                    [c * vx, c * vy, c * vz]
+                };
+                let fp = dc_force_a(ra_p);
+                let fm = dc_force_a(ra_m);
+                for nu in 0..3 {
+                    let h_val = -(fp[nu] - fm[nu]) * inv2h;
+                    hess_fixv[(3 * a + nu) * dim + col] += h_val;
+                    hess_fixv[(3 * j + nu) * dim + col] -= h_val;
+                }
+            }
+        }
+    }
+    let explicit_hess_ms = t_expl.elapsed().as_secs_f64() * 1e3;
+    Ok(HessianGeometryTerms {
+        dhv0: [dhv0_x, dhv0_y, dhv0_z],
+        ds: [ds_x, ds_y, ds_z],
+        hess_fixv,
+        m_mat,
+        g_mat,
+        setup_derivs_ms,
+        explicit_hess_ms,
+    })
+}
+
+/// Output of [`schur_screen_hessian`].
+pub struct ScreenedHessian {
+    pub hess_scc: Vec<f64>,
+    pub dq_scc: Vec<f64>,
+    pub chi_asym_rel: f64,
+    pub chi_max_col_sum: f64,
+}
+
+/// Coupled-perturbed SCC in f64: solve `(I − χγ) dQ = M + χG` and add the screening to the fixed-V
+/// Hessian. With `fractional_occ` and DOS(μ) > 0 the constant-N_e `δμ` row is bordered in, and
+/// `hess_fixv` receives its canonical rank-1 correction in place.
+pub fn schur_screen_hessian(
+    n_atom: usize,
+    chi_mat: &[f64],
+    gamma0: &[f64],
+    m_mat: &[f64],
+    g_mat: &[f64],
+    hess_fixv: &mut Vec<f64>,
+    fractional_occ: bool,
+) -> Result<ScreenedHessian> {
+    let dim = 3 * n_atom;
     let mut chi_asym2 = 0.0f64;
     let mut chi_norm2 = 0.0f64;
     let mut chi_max_col_sum = 0.0f64;
@@ -1616,13 +1778,13 @@ pub fn compute_full_scc_resolvent_hessian(
     }
     let chi_asym_rel = (chi_asym2 / chi_norm2.max(1e-30)).sqrt();
 
-    let chi_dm = DMatrix::from_row_slice(n_atom, n_atom, &chi_mat);
+    let chi_dm = DMatrix::from_row_slice(n_atom, n_atom, chi_mat);
     let gam_dm = DMatrix::from_row_slice(n_atom, n_atom, gamma0);
-    let m_dm = DMatrix::from_row_slice(n_atom, dim, &m_mat);
-    let g_dm = DMatrix::from_row_slice(n_atom, dim, &g_mat);
+    let m_dm = DMatrix::from_row_slice(n_atom, dim, m_mat);
+    let g_dm = DMatrix::from_row_slice(n_atom, dim, g_mat);
 
     let dos_mu = -one_chi_one;
-    let use_canonical_dmu = cfg.kt > 0.0 && dos_mu > 1e-8;
+    let use_canonical_dmu = fractional_occ && dos_mu > 1e-8;
 
     let (dq_scc_dm, dv_tilde_dm) = if use_canonical_dmu {
         // Exact canonical constant-Ne bordered (N+1) x (N+1) system:
@@ -1682,23 +1844,7 @@ pub fn compute_full_scc_resolvent_hessian(
                 dq_scc[b * dim + c] = dq[(b, c)];
             }
         }
-        let schur_solve_ms = t_schur.elapsed().as_secs_f64() * 1e3;
-        let total_ms = t_total.elapsed().as_secs_f64() * 1e3;
-        return Ok(ResolventHessianResult {
-            hess_scc,
-            hess_fixv,
-            chi: chi_mat,
-            dq_scc,
-            setup_derivs_ms,
-            explicit_hess_ms,
-            gpu_resolvent_ms,
-            schur_solve_ms,
-            total_ms,
-            total_cocg_iters,
-            worst_pole_res,
-            chi_asym_rel,
-            chi_max_col_sum,
-        });
+        return Ok(ScreenedHessian { hess_scc, dq_scc, chi_asym_rel, chi_max_col_sum });
     } else {
         let lhs = DMatrix::identity(n_atom, n_atom) - &chi_dm * &gam_dm;
         let rhs = &m_dm + &chi_dm * &g_dm;
@@ -1723,22 +1869,5 @@ pub fn compute_full_scc_resolvent_hessian(
             dq_scc[b * dim + c] = dq_scc_dm[(b, c)];
         }
     }
-    let schur_solve_ms = t_schur.elapsed().as_secs_f64() * 1e3;
-    let total_ms = t_total.elapsed().as_secs_f64() * 1e3;
-
-    Ok(ResolventHessianResult {
-        hess_scc,
-        hess_fixv,
-        chi: chi_mat,
-        dq_scc,
-        setup_derivs_ms,
-        explicit_hess_ms,
-        gpu_resolvent_ms,
-        schur_solve_ms,
-        total_ms,
-        total_cocg_iters,
-        worst_pole_res,
-        chi_asym_rel,
-        chi_max_col_sum,
-    })
+    Ok(ScreenedHessian { hess_scc, dq_scc, chi_asym_rel, chi_max_col_sum })
 }

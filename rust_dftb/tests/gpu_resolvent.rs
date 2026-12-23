@@ -1314,6 +1314,7 @@ fn test_end_to_end_crystal_vibrations_vs_dense() {
             max_iter: 256,
             check_every: 12,
             h_explicit: 1.0e-4,
+            ..Default::default()
         };
         let res = compute_full_scc_resolvent_hessian(
             &gpu,
@@ -2073,6 +2074,7 @@ fn test_smeared_canonical_full_scc_hessian_and_279_speed() {
         max_iter: 256,
         check_every: 12,
         h_explicit: 1e-4,
+        ..Default::default()
     };
     let res_smear = compute_full_scc_resolvent_hessian(
         &gpu, &cpu.ctx, &gamma_m, &rep_m, &crd_m,

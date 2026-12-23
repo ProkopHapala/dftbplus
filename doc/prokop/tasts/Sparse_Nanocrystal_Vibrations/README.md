@@ -24,7 +24,11 @@ update costs, why the SpGEMM is bandwidth-bound).
   the matrix-free paradigm shift (2026-12-13): contour-resolvent full-SCC
   Hessians + OMM central/FIRE/MD on exact `M_HS` SpMM, replacing the
   masked-SpGEMM ladder for gapped systems. Theory, unfiltered benchmarks,
-  skepticism audit (dense ceilings, no response localization yet).
+  skepticism audit (dense ceilings, no response localization yet). Baselines
+  corrected 2026-12-22. Its timings are from a GTX 1650; `Sparse_Performance.md`
+  used an RTX 3090, so the two sets must not be divided by each other.
+- **[../../reports/2026-12-22_sparse_gpu_review_and_plan.md](../../reports/2026-12-22_sparse_gpu_review_and_plan.md)** —
+  review, dense analytic Hessian, measured limits of each speedup idea, plan.
 - **Sparse_Nanocrystal_Vibrations.chat.md** — design discussion. The
   Tier-1 rebuttal (~line 11600 through ~13870) overrides the earlier
   review checklists.

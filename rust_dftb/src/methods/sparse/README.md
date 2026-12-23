@@ -38,17 +38,23 @@ single-precision f32; CPU reference is f64.
   multi-pole PCOCG in pure f32, fused contraction kernels, exact full-SCC
   Schur-complement screening via the dense `N×N` static charge susceptibility
   χ (solved once in f64 for all 3N columns). `compute_full_scc_resolvent_hessian`
-  is the entry point. Caveats: response vectors are **not** spatially truncated
-  (per-column cost grows with N — true O(N) needs active-row masking); χ and
-  the output Hessian are dense host matrices. Tests: `rust_dftb/tests/gpu_resolvent.rs`.
+  is the entry point; it errors on unconverged poles and on too few poles for the
+  gap, and displaces only symmetry-inequivalent atoms (`core/symmetry.rs`). The
+  explicit terms and the Schur solve are shared with the dense f64 Hessian
+  `methods/dftb/hessian_dense.rs`, which is the reference and is faster below
+  roughly 500 atoms. Caveats: response vectors are **not** spatially truncated
+  (per-column cost grows with N; masking pays only above ~1,000–3,000 atoms); χ and
+  the output Hessian are dense host matrices. Tests: `rust_dftb/tests/gpu_resolvent.rs`,
+  `rust_dftb/tests/hessian_analytic.rs`.
 - **omm.rs / omm.cl** — matrix-free Kim–Mauri–Galli orbital-minimization
   engine `OmmDftbEngine` for central SCC, FIRE relaxation and NVE MD:
   device-resident quartic line-search CG with zero loop allocations and zero
   program rebuilds, GPU `H_scc`+preconditioner assembly, `W` extraction only
-  at convergence, XL-BOMD charge extrapolation, dynamic shift
-  `σ = ε_max + 0.35 Ha`. Reduction precision selectable
-  `ReductionPrec::{F32, Df64, F64}` — Dekker double-float df64 is ~2.4× faster
-  than native f64 on consumer GPUs at identical 14-digit accuracy. Reusable
+  at convergence, linear extrapolation of converged charges as initial guess
+  (not XL-BOMD), dynamic shift `σ = ε_max + 0.35 Ha`. Integer occupations: needs
+  a gap, and returns `SccNotConverged` otherwise. Reduction precision selectable
+  `ReductionPrec::{F32, Df64, F64}` — Dekker double-float df64 is up to 2.4× faster
+  than native f64 on a GTX 1650 (`quartic` kernel) with the same energy to 1e-6 Ha. Reusable
   register-blocked 64×64 symmetric overlap GEMM (~1.1–1.3 TFLOPS eff.).
   **Not O(N):** dense orbitals `C (Norb×Nocc)` and `Nocc²` overlaps — dense
   ceiling at ~1,000–1,500 atoms. **NB: parallel engine to `SparseDftb`** —

@@ -26,8 +26,11 @@ are the pre-2026-09-23 column ladder in §4.
 > (`omm_new`/`omm_scc`/`omm_relax_fire`/`omm_md_nve`/`omm_vibrations`/
 > `omm_vibrations_smeared` Rhai bindings, demo
 > `scripts/omm_resolvent_demo.rhai`): zero `S⁻¹`, zero density-matrix
-> purification, exact full-SCC screening, ~7 ms per Hessian column at 279
-> atoms on a GTX 1650. The masked-SpGEMM ladder documented below
+> purification, full-SCC screening, ~7 ms per Hessian column at 279
+> atoms on a GTX 1650. Below ~500 atoms, or with a small gap, prefer
+> `omm_vibrations_dense(name, kT, out_file)`: the same Hessian in f64 on the CPU
+> (2026-12-22). Relax first (`omm_relax_fire`): imaginary modes now print a
+> warning. `omm_scc` stops with an error on metals. The masked-SpGEMM ladder documented below
 > (`VIB_FROZEN`/`VIB_LITE`/bold-DMM) remains the reference implementation
 > and the fallback for systems where the resolvent contour is not yet
 > validated. Theory, benchmarks and caveats:

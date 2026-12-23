@@ -101,6 +101,10 @@ pub struct DftbCpu {
     q_out: Vec<f64>,
     residual: Vec<f64>,
     v_shift: Vec<f64>,
+    /// Potential of charges outside this system, Ha/e per atom (zero by default). Added to γΔq, so energies returned
+    /// by `build_result`/`eval_carried_charges` contain HALF of the interaction when the outside charges are quantum
+    /// fragments treated the same way: the sum over fragments then counts each pair once.
+    pub v_ext: Vec<f64>,
     dq: Vec<f64>, // C3: preallocated Δq, no per-iter alloc
     h_prime: DMatrix<f64>,
     b_mat: DMatrix<f64>,      // C4: preallocated B = V_orb·L, no per-iter clone
@@ -111,7 +115,7 @@ pub struct DftbCpu {
     c_occ: DMatrix<f64>,      // M3: preallocated N×N_occ
     sc_occ: DMatrix<f64>,     // M3: preallocated N×N_occ
     eps_occ: Vec<f64>,        // M5: preallocated occupied eigenvalues
-    orb_to_atom_lut: Vec<u8>, // H7: O(1) orbital→atom lookup
+    pub orb_to_atom_lut: Vec<u32>, // H7: O(1) orbital→atom lookup (was u8: wrapped silently above 256 atoms)
     pub eigenvalues: DVector<f64>,
     pub eigenvectors: DMatrix<f64>,
     mixer: MixerKind,
@@ -288,14 +292,14 @@ impl DftbCpu {
         let lapack_iwork = vec![0i32; liwork as usize];
 
         // H7: Precompute orbital→atom lookup table (O(1) in hot loop)
-        let orb_to_atom_lut: Vec<u8> = (0..n_orbs)
+        let orb_to_atom_lut: Vec<u32> = (0..n_orbs)
             .map(|mu| {
-                let mut found = 0u8;
+                let mut found = 0u32;
                 for a in 0..n_atoms {
                     let off = ctx.atom_orb_off[a] as usize;
                     let norb = ctx.atom_n_orb[a] as usize;
                     if mu < off + norb {
-                        found = a as u8;
+                        found = a as u32;
                         break;
                     }
                 }
@@ -335,6 +339,7 @@ impl DftbCpu {
             q_out: vec![0.0; n_atoms],
             residual: vec![0.0; n_atoms],
             v_shift: vec![0.0; n_atoms],
+            v_ext: vec![0.0; n_atoms],
             dq: vec![0.0; n_atoms],
             h_prime: DMatrix::zeros(n_orbs, n_orbs),
             b_mat: DMatrix::zeros(n_orbs, n_orbs),
@@ -586,7 +591,7 @@ impl DftbCpu {
                 self.dq[i] = self.charges[i] - self.q0[i];
             }
             for a in 0..nat {
-                self.v_shift[a] = 0.0;
+                self.v_shift[a] = self.v_ext[a];
                 for b in 0..nat {
                     self.v_shift[a] += self.gamma_mat[a * nat + b] * self.dq[b];
                 }
@@ -1084,6 +1089,79 @@ impl DftbCpu {
         check_newton(&out.forces, "SCC total", 1e-6);
 
         Ok(out)
+    }
+
+    /// Shadow energy and its exact forces at carried charges `n`, from ONE diagonalization, no SCC.
+    /// `E(R,n) = min_D Tr(D H0) + (Δq[D] − ½Δn)·γΔn` (+ repulsion); equals the SCC energy when `q[D] = n`, and the
+    /// error is quadratic in `q − n`. The forces are `−∂E/∂R` at fixed `n`, exact for any `n`; the pair Coulomb
+    /// charge product is `Δq_iΔn_j + Δq_jΔn_i − Δn_iΔn_j`, not `Δn_iΔn_j`.
+    /// Returns (energy, forces, q[D]). Reference for charge-propagating MD (Niklasson, XL-BOMD).
+    pub fn eval_carried_charges(
+        &mut self,
+        n: &[f64],
+        repulsive: &[Option<crate::methods::dftb::forces::RepulsiveSpline>],
+    ) -> Result<(f64, crate::methods::dftb::forces::Forces, Vec<f64>)> {
+        self.set_charges(n);
+        self.solve_scc(1, f64::INFINITY)?; // one solve at H[n]; returns before the mixer touches the charges
+        let res = self.build_result(); // Tr(D H0) + ½Δn·V
+        self.shadow_from_result(n, res, repulsive)
+    }
+
+    /// H[n] = H0 + ½S(V_i+V_j) at carried charges, no diagonalization. Leaves V ready for `eval_carried_orbitals`.
+    pub fn hamiltonian_at(&mut self, n: &[f64]) -> DMatrix<f64> {
+        self.set_charges(n);
+        let nat = self.n_atoms;
+        for a in 0..nat {
+            self.v_shift[a] = self.v_ext[a] + (0..nat).map(|b| self.gamma_mat[a * nat + b] * (n[b] - self.q0[b])).sum::<f64>();
+        }
+        let (at, v) = (&self.orb_to_atom_lut, &self.v_shift);
+        DMatrix::from_fn(self.n_orbs, self.n_orbs, |i, j| self.h0[(i, j)] + 0.5 * self.s[(i, j)] * (v[at[i] as usize] + v[at[j] as usize]))
+    }
+
+    /// `eval_carried_charges` with orbitals from elsewhere: columns 0..n_occ of `u` are S-orthonormal and span the
+    /// occupied space of `h = hamiltonian_at(n)`; they need not be eigenvectors (W = ½ D H D).
+    pub fn eval_carried_orbitals(
+        &mut self,
+        n: &[f64],
+        h: &DMatrix<f64>,
+        u: &DMatrix<f64>,
+        repulsive: &[Option<crate::methods::dftb::forces::RepulsiveSpline>],
+    ) -> Result<(f64, crate::methods::dftb::forces::Forces, Vec<f64>)> {
+        self.eigenvectors.copy_from(u);
+        let mut res = self.build_result();
+        res.edm = &res.density * h * &res.density * 0.5;
+        self.q_out.fill(0.0);
+        for mu in 0..self.n_orbs {
+            self.q_out[self.orb_to_atom_lut[mu] as usize] += res.density.column(mu).dot(&self.s.column(mu));
+        }
+        self.shadow_from_result(n, res, repulsive)
+    }
+
+    fn shadow_from_result(
+        &mut self,
+        n: &[f64],
+        res: CpuSccResult,
+        repulsive: &[Option<crate::methods::dftb::forces::RepulsiveSpline>],
+    ) -> Result<(f64, crate::methods::dftb::forces::Forces, Vec<f64>)> {
+        let q = self.q_out.clone();
+        let mut f = self.compute_forces(&res, repulsive)?;
+        let nat = self.n_atoms;
+        let mut e = res.energy;
+        for i in 0..nat {
+            e += (q[i] - n[i]) * self.v_shift[i];
+            for j in (i + 1)..nat {
+                let (dqi, dqj, dni, dnj) = (q[i] - self.q0[i], q[j] - self.q0[j], n[i] - self.q0[i], n[j] - self.q0[j]);
+                let coef = -(dqi * dnj + dqj * dni - 2.0 * dni * dnj) * self.gamma_prime_over_r[i * nat + j];
+                for c in 0..3 {
+                    let g = coef * (self.coords[i][c] - self.coords[j][c]);
+                    f.scc_dc[i][c] += g;
+                    f.scc_dc[j][c] -= g;
+                    f.forces[i][c] += g;
+                    f.forces[j][c] -= g;
+                }
+            }
+        }
+        Ok((e, f, q))
     }
 }
 

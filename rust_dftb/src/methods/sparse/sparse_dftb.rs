@@ -276,7 +276,7 @@ impl Default for SparseDftbConfig {
     }
 }
 
-/// s/p DFTB valence electrons. SK onsite `q0` is a trailing-field parser bug — do not use it.
+/// s/p DFTB valence electrons. Independent of the SK onsite `q0` (its parser misread some files until 2026-12-22).
 pub fn valence_q0(species: &[String]) -> Result<Vec<f64>> {
     species.iter().map(|sp| {
         let v = match sp.as_str() {
@@ -290,7 +290,7 @@ pub fn valence_q0(species: &[String]) -> Result<Vec<f64>> {
             "S" | "s" => 6.0,
             "Cl" | "cl" => 7.0,
             _ => return Err(DftbError::InvalidInput(format!(
-                "valence_q0: no s/p DFTB valence for '{sp}'. Pass explicit q0 or extend the table. Do not use SK onsite q0 (parser reads trailing fields)."
+                "valence_q0: no s/p DFTB valence for '{sp}'. Pass explicit q0 or extend the table."
             ))),
         };
         Ok(v)

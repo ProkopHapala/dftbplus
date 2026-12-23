@@ -95,7 +95,7 @@ impl Element {
             Element::Cl => 35.45,
         }
     }
-    /// s/p DFTB valence electrons. Not SK onsite `q0` (parser reads trailing fields).
+    /// s/p DFTB valence electrons. Independent of the SK onsite `q0`.
     pub fn valence_electrons(&self) -> f64 {
         match self {
             Element::H => 1.0,

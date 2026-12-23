@@ -351,36 +351,29 @@ fn sk_read_onsite_sp(path: &Path) -> Result<AtomicParamsSp> {
     let grid_line = lines
         .next()
         .ok_or_else(|| DftbError::Parse("missing grid line".into()))?;
-    let grid_nums: Vec<f64> = parse_numbers_strict(grid_line)?;
-    let n_shell = if grid_nums.len() >= 3 {
-        grid_nums[2] as usize
-    } else {
-        1
-    };
+    parse_numbers_strict(grid_line)?; // validates the grid line; its optional 3rd number is NOT a shell count
 
     let line2 = lines
         .next()
         .ok_or_else(|| DftbError::Parse("missing onsite line".into()))?;
     let nums: Vec<f64> = parse_numbers_loose(line2);
 
-    if nums.len() < 3 {
-        return Err(DftbError::Parse("onsite line too short".into()));
+    // SKF homonuclear onsite line, FIXED positions (extended '@' files prepend f-shell columns):
+    //   simple:   Ed Ep Es SPE Ud Up Us fd fp fs            [optional trailing comments/spin data]
+    //   extended: Ef Ed Ep Es SPE Uf Ud Up Us ff fd fp fs
+    // Occupations used to be read as "the last n_shell numbers", which gave Si 2 electrons with
+    // pbc-0-3 (no 3rd grid number) and garbage with matsci-0-3 (trailing spin constants).
+    let extended = first.trim_start().starts_with('@');
+    let (i_ed, i_us, i_occ, n_min) = if extended { (1usize, 8usize, 9usize, 13usize) } else { (0, 6, 7, 10) };
+    if nums.len() < n_min {
+        return Err(DftbError::Parse(format!(
+            "{}: onsite line has {} numbers, need >= {n_min} (extended={extended}): '{line2}'", path.display(), nums.len()
+        )));
     }
-
-    let e_d = nums[0];
-    let e_p = nums[1];
-    let e_s = nums[2];
-    let _ = e_d;
-
-    // Hubbard U is at index 6 in the standard mio SK format onsite line.
-    // Format: Ed Ep Es <params> U_hub ... q0 values
-    let u_hubbard = if nums.len() > 6 { nums[6] } else { 0.0 };
-
-    let q0 = if nums.len() >= n_shell {
-        nums[nums.len() - n_shell..].iter().sum()
-    } else {
-        0.0
-    };
+    let e_p = nums[i_ed + 1];
+    let e_s = nums[i_ed + 2];
+    let u_hubbard = nums[i_us];
+    let q0: f64 = nums[i_occ..n_min].iter().sum();
 
     Ok(AtomicParamsSp {
         e_s,

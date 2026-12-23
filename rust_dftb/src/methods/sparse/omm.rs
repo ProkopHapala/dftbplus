@@ -17,11 +17,12 @@
 
 use crate::core::error::{DftbError, Result};
 use crate::core::neighbor::NeighborBuilder;
-use crate::methods::dftb::dftb_cpu::SystemContextStatic;
+use crate::methods::dftb::dftb_cpu::{CpuSccResult, DftbCpu, SystemContextStatic};
 use crate::methods::dftb::forces::{
     parse_all_repulsive, repulsive_energy_cached, repulsive_force_cached, RepulsiveSpline,
 };
 use crate::methods::dftb::gamma::GammaTable;
+use crate::methods::dftb::hessian_dense::{block_pattern, compute_dense_hessian, pack_blocks, DenseHessianConfig, DenseHessianResult};
 use crate::methods::dftb::rotation::{DirectionCosines, Rotation};
 use crate::methods::dftb::sk_data::SkData;
 use crate::methods::sparse::bsr4::{Bsr4Matrix, BS, BS2};
@@ -38,6 +39,25 @@ use std::time::Instant;
 const OMM_MTILE: usize = 32;
 const OMM_RED_WGS: usize = 64;
 const OMM_RED_LWS: usize = 256;
+/// Charge residual (rms, e) at which the SCC leaves Broyden mixing for the single-loop total-energy minimization.
+const Q_RMS_DIRECT: f64 = 3e-3;
+
+/// CG memory carried between `solve_fixed_h_dev` calls, so that H may follow the charges at every orbital step.
+#[derive(Debug, Clone, Copy)]
+struct OmmCg {
+    k: usize,   // steps since the last restart
+    gz: f64,    // previous g·z
+    scale: f64, // step length / fixed-H optimal step length (<1: Hartree response stiffens the search direction)
+    alpha: f64, // last step taken (0 = none)
+    c1: f64,    // dE/dalpha along the last direction [Ha]
+}
+
+impl Default for OmmCg {
+    fn default() -> Self {
+        Self { k: 0, gz: 0.0, scale: 1.0, alpha: 0.0, c1: 0.0 }
+    }
+}
+
 const ANG2BOHR: f64 = 1.889_726_133;
 const ACCEL_HA_ANG_AMU_TO_ANG_FS2: f64 = 0.262_549_963_947_555;
 const AMU_ANG2_FS2_TO_HA: f64 = 3.808_798_847_133_43;
@@ -202,6 +222,8 @@ pub struct OmmSolveStats {
     pub iters: usize,
     pub grad_rms: f64,
     pub sigma: f32,
+    /// `grad_rms < tol_grad` was reached. Callers must check it: hitting `max_iter` is not a result.
+    pub converged: bool,
 }
 
 /// Device-resident GPU OMM workspace (pure `f32` bulk + selectable `f32`/`df64`/`f64` reductions, 0 atomics).
@@ -235,6 +257,7 @@ pub struct OmmSolver {
     hc_buf: Buffer<f32>,
     sc_buf: Buffer<f32>,
     p_buf: Buffer<f32>,
+    ck_buf: Buffer<f32>, // C*M_K of the charge extraction; separate from P, which CG needs afterwards
     hp_buf: Buffer<f32>,
     sp_buf: Buffer<f32>,
     g_buf: Buffer<f32>,
@@ -304,6 +327,7 @@ impl OmmSolver {
         let hc_buf = gpu.zero_f32(mat_len)?;
         let sc_buf = gpu.zero_f32(mat_len)?;
         let p_buf = gpu.zero_f32(mat_len)?;
+        let ck_buf = gpu.zero_f32(mat_len)?;
         let hp_buf = gpu.zero_f32(mat_len)?;
         let sp_buf = gpu.zero_f32(mat_len)?;
         let g_buf = gpu.zero_f32(mat_len)?;
@@ -399,7 +423,7 @@ impl OmmSolver {
             .program(&program).name("omm_extract_dw_hs").queue(queue.clone())
             .arg(cap as u32).arg(n_occ as u32).arg(1u32)
             .arg(&block_row_buf).arg(&dummy_u32)
-            .arg(&c_buf).arg(&p_buf).arg(&g_buf)
+            .arg(&c_buf).arg(&ck_buf).arg(&g_buf)
             .arg(&d_hs_buf).arg(&w_hs_buf)
             .build().map_err(map_ocl_err)?;
         let k_mulliken = Kernel::builder()
@@ -436,6 +460,7 @@ impl OmmSolver {
             hc_buf,
             sc_buf,
             p_buf,
+            ck_buf,
             hp_buf,
             sp_buf,
             g_buf,
@@ -683,8 +708,10 @@ impl OmmSolver {
             &s_dev.values,
             atom_n_orb,
             tol_grad,
+            0.25 * tol_grad,
             max_iter,
             false,
+            &mut OmmCg::default(),
         )
     }
 
@@ -692,7 +719,7 @@ impl OmmSolver {
     /// Zero allocations, zero `H_scc` or `inv_diag` PCIe uploads, `64×64` symmetric overlap GEMMs,
     /// selectable `F32`/`Df64`/`F64` reductions, and automatic `σ` safety guard if `c4 <= 0`.
     #[allow(clippy::too_many_arguments)]
-    pub fn solve_fixed_h_dev(
+    fn solve_fixed_h_dev(
         &mut self,
         row_ptr: &Buffer<u32>,
         col_idx: &Buffer<u32>,
@@ -701,8 +728,10 @@ impl OmmSolver {
         s_val: &Buffer<f32>,
         atom_n_orb: &[u8],
         tol_grad: f64,
+        freeze_tol: f64, // entry gradient below which C is kept unchanged
         max_iter: usize,
         precond_ready: bool,
+        cg: &mut OmmCg,
     ) -> Result<OmmSolveStats> {
         if !self.initialized {
             self.seed_cold(atom_n_orb)?;
@@ -720,10 +749,11 @@ impl OmmSolver {
         self.enq_overlap_at_b(n_occ, n_occ, self.n_orb, true, &self.c_buf, &self.sc_buf, &self.o0_buf)?;
         self.enq_overlap_at_b(n_occ, n_occ, self.n_orb, true, &self.c_buf, &self.hc_buf, &self.h0_buf)?;
 
-        let mut g_dot_z_prev = 0.0f64;
+        cg.alpha = 0.0;
         let mut iters_done = 0usize;
         let mut grad_rms = 0.0f64;
         let mut sigma_bumps = 0usize;
+        let mut converged = false;
 
         for it in 0..max_iter {
             // 1. Gradient G = HC*(2I - O_0) - SC*H_0 (64x64 register-blocked)
@@ -733,7 +763,7 @@ impl OmmSolver {
             )?;
 
             // 2. GPU reduction of (g2, g_dot_z, pr_num) + copy G -> G_prev (reads 1.5 KB!)
-            self.k_grad_dots.set_arg(2, if it > 0 && g_dot_z_prev > 0.0 { 1u32 } else { 0u32 }).map_err(map_ocl_err)?;
+            self.k_grad_dots.set_arg(2, if cg.k > 0 && cg.gz > 0.0 { 1u32 } else { 0u32 }).map_err(map_ocl_err)?;
             unsafe {
                 self.k_grad_dots.cmd().global_work_size(red_gws).local_work_size(OMM_RED_LWS)
                     .enq().map_err(map_ocl_err)?;
@@ -751,16 +781,18 @@ impl OmmSolver {
             grad_rms = (g2.max(0.0) / (mat_len as f64)).sqrt();
             // Do not freeze C at it==0 unless gradient is well below tolerance,
             // so Broyden never sees a stalled zero charge response between SCC steps.
-            if grad_rms < tol_grad && (it > 0 || grad_rms < 0.25 * tol_grad) {
+            if grad_rms < tol_grad && (it > 0 || grad_rms < freeze_tol) {
                 iters_done = it;
+                converged = true;
                 break;
             }
-            let beta = if it == 0 || it % 25 == 0 || g_dot_z_prev < 1e-30 {
+            let beta = if cg.k % 25 == 0 || cg.gz < 1e-30 {
                 0.0
             } else {
-                (pr_num / g_dot_z_prev).clamp(0.0, 5.0)
+                (pr_num / cg.gz).clamp(0.0, 5.0)
             };
-            g_dot_z_prev = g_dot_z;
+            cg.gz = g_dot_z;
+            cg.k += 1;
 
             // 3. P = -inv_diag*G + beta*P on GPU
             self.k_cg_p.set_arg(2, beta as f32).map_err(map_ocl_err)?;
@@ -809,20 +841,21 @@ impl OmmSolver {
                 self.enq_spmm_bufs(row_ptr, col_idx, h_val, s_val, &self.c_buf, &self.hc_buf, &self.sc_buf)?;
                 self.enq_overlap_at_b(n_occ, n_occ, self.n_orb, true, &self.c_buf, &self.sc_buf, &self.o0_buf)?;
                 self.enq_overlap_at_b(n_occ, n_occ, self.n_orb, true, &self.c_buf, &self.hc_buf, &self.h0_buf)?;
-                g_dot_z_prev = 0.0;
+                cg.gz = 0.0;
                 continue;
             }
 
             let mut alpha = solve_quartic_min(c1, c2, c3, c4);
             if alpha <= 0.0 || !alpha.is_finite() {
                 if beta > 0.0 {
-                    g_dot_z_prev = 0.0;
+                    cg.gz = 0.0;
                     continue;
                 }
                 iters_done = it + 1;
                 break;
             }
-            alpha = alpha.min(10.0);
+            alpha = alpha.min(10.0) * cg.scale;
+            (cg.alpha, cg.c1) = (alpha, c1);
 
             // 7. Update C, HC, SC and O0, H0 completely on GPU (ZERO PCIe upload!)
             self.k_axpy3.set_arg(1, alpha as f32).map_err(map_ocl_err)?;
@@ -845,7 +878,16 @@ impl OmmSolver {
             iters: iters_done,
             grad_rms,
             sigma: self.sigma,
+            converged,
         })
+    }
+
+    /// Move further by `dalpha` along the last CG direction and refresh `O_0, H_0`.
+    fn shift_along_p(&mut self, dalpha: f64) -> Result<()> {
+        self.k_axpy3.set_arg(1, dalpha as f32).map_err(map_ocl_err)?;
+        unsafe { self.k_axpy3.cmd().global_work_size(self.n_orb * self.n_occ).enq().map_err(map_ocl_err)?; }
+        self.enq_overlap_at_b(self.n_occ, self.n_occ, self.n_orb, true, &self.c_buf, &self.sc_buf, &self.o0_buf)?;
+        self.enq_overlap_at_b(self.n_occ, self.n_occ, self.n_orb, true, &self.c_buf, &self.hc_buf, &self.h0_buf)
     }
 
     /// Device-resident extraction of `D_hs` (and optionally `W_hs` when `need_w == true`)
@@ -887,13 +929,13 @@ impl OmmSolver {
         self.enq_gemm_ab(n_occ, n_occ, n_occ, 0, &self.o0_buf, &self.o0_buf, &self.h2_buf, &self.o0_buf, &self.o2_buf)?;
         self.enq_gemm_ab(n_occ, n_occ, n_occ, 2, &self.h2_buf, &self.o0_buf, &self.o2_buf, &self.o0_buf, &self.o1_buf)?;
 
-        // 3. Build M_K = 2*Z (in o2_buf) and C_K = C * M_K (in p_buf)
+        // 3. Build M_K = 2*Z (in o2_buf) and C_K = C * M_K (in ck_buf)
         self.k_scale.set_arg(0, occ2 as u32).map_err(map_ocl_err)?;
         self.k_scale.set_arg(1, 2.0f32).map_err(map_ocl_err)?;
         self.k_scale.set_arg(2, &self.o1_buf).map_err(map_ocl_err)?;
         self.k_scale.set_arg(3, &self.o2_buf).map_err(map_ocl_err)?;
         unsafe { self.k_scale.cmd().global_work_size(occ2).enq().map_err(map_ocl_err)?; }
-        self.enq_gemm_ab(self.n_orb, n_occ, n_occ, 0, &self.c_buf, &self.sc_buf, &self.o2_buf, &self.h0_buf, &self.p_buf)?;
+        self.enq_gemm_ab(self.n_orb, n_occ, n_occ, 0, &self.c_buf, &self.sc_buf, &self.o2_buf, &self.h0_buf, &self.ck_buf)?;
 
         if need_w {
             // M_W = (2*Z) * H_occ * Z (in h1_buf) and C_W = C * M_W (in g_buf)
@@ -929,7 +971,7 @@ impl OmmSolver {
         Ok(())
     }
 
-    /// Compute ONLY `W_hs` on GPU once after SCC converges (reuses `o1_buf = O^-1`, `o2_buf = 2*O^-1`, `h1_buf = H_occ`, `p_buf = C_K`!).
+    /// Compute ONLY `W_hs` on GPU once after SCC converges (reuses `o1_buf = O^-1`, `o2_buf = 2*O^-1`, `h1_buf = H_occ`, `ck_buf = C_K`!).
     pub fn finish_w_hs_after_scc(
         &self,
         nblock: usize,
@@ -1136,8 +1178,9 @@ impl OmmSolver {
         let mut p = vec![0.0f64; self.n_orb];
         let mut g2_prev = 0.0f64;
         let mut e_lumo = e_homo + 0.1;
+        let mut res_lumo = f64::INFINITY; // |(H − e_lumo S) v|
 
-        for it in 0..40 {
+        for it in 0..200 {
             let vhv: f64 = v.iter().zip(&hv).map(|(a, b)| a * b).sum();
             let vsv: f64 = v.iter().zip(&sv).map(|(a, b)| a * b).sum();
             if vsv <= 1e-30 {
@@ -1152,7 +1195,8 @@ impl OmmSolver {
             let mut g: Vec<f64> = (0..self.n_orb).map(|k| hv[k] - e_lumo * sv[k]).collect();
             deflate(&mut g);
             let g2: f64 = g.iter().map(|x| x * x).sum();
-            if g2.sqrt() < 1e-4 {
+            res_lumo = g2.sqrt();
+            if res_lumo < 1e-4 {
                 break;
             }
             let beta = if it == 0 || it % 15 == 0 || g2_prev < 1e-30 { 0.0 } else { (g2 / g2_prev).min(2.0) };
@@ -1180,6 +1224,13 @@ impl OmmSolver {
                 sv[k] += step * sp[k];
             }
         }
+        // e_lumo is a Rayleigh quotient, i.e. an UPPER bound: an unconverged value overestimates the gap.
+        let gap = e_lumo - e_homo;
+        if !(gap > 0.0) || res_lumo > 0.05 * gap {
+            return Err(DftbError::SccNotConverged(format!(
+                "OmmSolver::spectral_bounds: LUMO not resolved, |(H-eS)v|={res_lumo:.2e} vs gap={gap:.3e} Ha (e_homo={e_homo:.5}, e_lumo={e_lumo:.5}). Small-gap or metallic system: use Fermi smearing."
+            )));
+        }
         Ok((e_min, e_homo, e_lumo))
     }
 }
@@ -1189,6 +1240,7 @@ impl OmmSolver {
 /// buffer allocations inside SCC / FIRE / MD loops!).
 pub struct OmmDftbEngine {
     pub gpu: SparseBsr4Gpu,
+    pub sk: SkData, // for the f64 CPU central state (`cpu_central_state`)
     pub ctx: SystemContextStatic,
     pub gamma_tbl: GammaTable,
     pub repulsive: Vec<Option<RepulsiveSpline>>,
@@ -1305,6 +1357,7 @@ impl OmmDftbEngine {
 
         let mut eng = Self {
             gpu,
+            sk: sk_val,
             ctx,
             gamma_tbl,
             repulsive,
@@ -1503,6 +1556,46 @@ impl OmmDftbEngine {
         Ok(())
     }
 
+    /// H_scc = H0 + ½(V_i+V_j)S and its preconditioner from `self.charges`; uploads only the n_atom potentials.
+    fn update_h_scc_dev(&mut self) -> Result<()> {
+        let n_atom = self.species.len();
+        for a in 0..n_atom {
+            let mut va = 0.0f64;
+            for b in 0..n_atom {
+                va += self.gamma_mat[a * n_atom + b] * (self.charges[b] - self.q0[b]);
+            }
+            self.v0[a] = va;
+            self.v_atom_f32[a] = va as f32;
+        }
+        self.v_atom_buf.write(&self.v_atom_f32).len(n_atom).enq().map_err(map_ocl_err)?;
+        self.omm.enq_update_hscc_and_precond(self.dev_nblock, &self.block_row_buf, &self.col_idx_buf, &self.h0_val_buf, &self.s_val_buf, &self.v_atom_buf, &self.h_scc_val_buf)
+    }
+
+    fn orbital_steps(&mut self, tol: f64, freeze_tol: f64, max_iter: usize, cg: &mut OmmCg) -> Result<OmmSolveStats> {
+        self.omm.solve_fixed_h_dev(&self.row_ptr_buf, &self.col_idx_buf, &self.diag_block_buf, &self.h_scc_val_buf, &self.s_val_buf, &self.ctx.atom_n_orb, tol, freeze_tol, max_iter, true, cg)
+    }
+
+    /// `q_out = q[C]`, `residual = q_out - charges`; returns the rms residual.
+    fn charges_from_orbitals(&mut self) -> Result<f64> {
+        self.omm.compute_dw_and_mulliken_dev(&self.gpu, self.dev_nblock, &self.row_ptr_buf, &self.col_idx_buf, &self.block_row_buf, &self.s_val_buf, false, &mut self.q_out_host)?;
+        let mut r2 = 0.0f64;
+        for a in 0..self.charges.len() {
+            let d = self.q_out_host[a] - self.charges[a];
+            self.residual_host[a] = d;
+            r2 += d * d;
+        }
+        Ok((r2 / self.charges.len() as f64).sqrt())
+    }
+
+    /// Self-consistent OMM + forces. Converged means: the orbital gradient of the TOTAL energy is below
+    /// `omm_grad_tol/4`, with H built from the charges of these very orbitals. Anything else is an error.
+    ///
+    /// Two phases. (1) Broyden mixing with orbital minimization at fixed H, until the charge residual is below
+    /// `Q_RMS_DIRECT`. (2) Direct minimization of E[C, q[C]]: H follows the charges at every orbital step.
+    /// Phase 1 alone cannot reach small residuals in f32: a charge change of 1e-4 e moves the orbital gradient by
+    /// less than its tolerance, so the orbitals either ignore it or overreact, and Broyden stalls or jumps
+    /// (measured: stalls at 1e-5..1e-4 e on Si71/Si279 even for orbital gradients of 6e-8).
+    /// If phase 1 reaches `q_tol` by itself, phase 2 still re-tests the gradient at the final charges.
     pub fn solve_scc_and_forces(
         &mut self,
         max_scc: usize,
@@ -1515,76 +1608,75 @@ impl OmmDftbEngine {
         let mut total_omm_iters = 0usize;
         let mut scc_iters = 0usize;
         let was_cold = !self.omm.is_initialized();
+        let verbose = std::env::var_os("RUST_DFTB_SCC_VERBOSE").is_some();
+        let q_switch = q_tol.max(Q_RMS_DIRECT);
+        let mut last = (f64::INFINITY, f64::INFINITY); // (charge rms, orbital gradient rms)
+        let mut near = false;
 
         for it in 0..max_scc {
             scc_iters = it + 1;
-            // 1. Compute atomic shift V_atom (tiny O(N^2) vector) and upload ONLY n_atom floats!
-            for a in 0..n_atom {
-                let mut va = 0.0f64;
-                for b in 0..n_atom {
-                    va += self.gamma_mat[a * n_atom + b] * (self.charges[b] - self.q0[b]);
-                }
-                self.v0[a] = va;
-                self.v_atom_f32[a] = va as f32;
-            }
-            self.v_atom_buf.write(&self.v_atom_f32).len(n_atom).enq().map_err(map_ocl_err)?;
-
-            // 2. Fused GPU H_scc = H0 + 0.5*(V_i + V_j)*S AND inv_diag preconditioner update!
-            //    ZERO H_scc upload, ZERO inv_diag upload, ZERO GPU buffer allocation!
-            self.omm.enq_update_hscc_and_precond(
-                nblock,
-                &self.block_row_buf,
-                &self.col_idx_buf,
-                &self.h0_val_buf,
-                &self.s_val_buf,
-                &self.v_atom_buf,
-                &self.h_scc_val_buf,
-            )?;
-
-            // 3. Use 2e-5 on cold it==0 only (avoids wasting cold OMM iters on neutral q0),
-            //    and exact `omm_grad_tol` on all subsequent / warm-started iterations.
-            let inner_tol = if was_cold && it == 0 {
-                omm_grad_tol.max(2e-5)
-            } else {
-                omm_grad_tol
-            };
-            let st = self.omm.solve_fixed_h_dev(
-                &self.row_ptr_buf,
-                &self.col_idx_buf,
-                &self.diag_block_buf,
-                &self.h_scc_val_buf,
-                &self.s_val_buf,
-                &self.ctx.atom_n_orb,
-                inner_tol,
-                omm_max_iter,
-                true,
-            )?;
+            self.update_h_scc_dev()?;
+            let inner_tol = if was_cold && it == 0 { omm_grad_tol.max(2e-5) } else { omm_grad_tol }; // cold: neutral charges are not worth more
+            let st = self.orbital_steps(inner_tol, 0.25 * inner_tol, omm_max_iter, &mut OmmCg::default())?;
             total_omm_iters += st.iters;
-
-            // 4. Device-resident D_hs extraction + Mulliken charges (skips W_hs during SCC!)
-            self.omm.compute_dw_and_mulliken_dev(
-                &self.gpu,
-                nblock,
-                &self.row_ptr_buf,
-                &self.col_idx_buf,
-                &self.block_row_buf,
-                &self.s_val_buf,
-                false,
-                &mut self.q_out_host,
-            )?;
-
-            let mut rms2 = 0.0f64;
-            for a in 0..n_atom {
-                let d = self.q_out_host[a] - self.charges[a];
-                self.residual_host[a] = d;
-                rms2 += d * d;
+            let rms = self.charges_from_orbitals()?;
+            last = (rms, st.grad_rms);
+            if verbose {
+                eprintln!("    [omm scc] it {it:>2}  q_rms={rms:.3e}  grad_rms={:.3e}  inner={}  inner_conv={}", st.grad_rms, st.iters, st.converged);
             }
-            let rms = (rms2 / n_atom as f64).sqrt();
-            if rms < q_tol && (!was_cold || it > 0) {
-                self.charges.copy_from_slice(&self.q_out_host);
+            if rms < q_switch && st.converged {
+                near = true;
                 break;
             }
             self.mixer.mix(&mut self.charges, &self.q_out_host, &self.residual_host);
+        }
+        if !near {
+            return Err(DftbError::SccNotConverged(format!(
+                "OMM SCC: {scc_iters}/{max_scc} charge iterations ({total_omm_iters} orbital steps), charge rms={:.2e} (needs {q_switch:.1e}), orbital gradient rms={:.2e} (tol {omm_grad_tol:.1e}), n_atom={n_atom}. The number of steps grows as the gap closes; metals need the dense solver with Fermi smearing.", last.0, last.1
+            )));
+        }
+
+        self.charges.copy_from_slice(&self.q_out_host);
+        let tol = 0.25 * omm_grad_tol;
+        let mut cg = OmmCg::default();
+        let mut converged = false;
+        for it in 0..=omm_max_iter {
+            self.update_h_scc_dev()?;
+            let st = self.orbital_steps(tol, tol, 1, &mut cg)?;
+            last.1 = st.grad_rms;
+            if st.converged {
+                self.charges_from_orbitals()?; // same C; refreshes H_occ = CᵀHC for the energy-weighted density
+                converged = true;
+                break;
+            }
+            if cg.alpha == 0.0 {
+                continue; // direction or sigma was reset, C unchanged
+            }
+            total_omm_iters += 1;
+            last.0 = self.charges_from_orbitals()?;
+            // E(a) = c1·a + ½c·a² at fixed H, plus the Hartree term ½(Δq·γΔq)(a/alpha)²: rescale the step to its minimum.
+            let mut hartree = 0.0f64;
+            for a in 0..n_atom {
+                for b in 0..n_atom {
+                    hartree += self.residual_host[a] * self.gamma_mat[a * n_atom + b] * self.residual_host[b];
+                }
+            }
+            let a_fix = cg.alpha / cg.scale;
+            let best = 1.0 / (1.0 + hartree / (cg.alpha * cg.alpha) * a_fix / -cg.c1);
+            if verbose {
+                eprintln!("    [omm direct] it {it:>2}  dq_rms={:.3e}  grad_rms={:.3e}  step/fixed-H step={:.3} best={best:.3}", last.0, st.grad_rms, cg.scale);
+            }
+            if (best / cg.scale - 1.0).abs() > 0.2 {
+                self.omm.shift_along_p((best - cg.scale) * a_fix)?;
+                last.0 = self.charges_from_orbitals()?;
+            }
+            cg.scale = best;
+            self.charges.copy_from_slice(&self.q_out_host);
+        }
+        if !converged {
+            return Err(DftbError::SccNotConverged(format!(
+                "OMM total-energy minimization: {omm_max_iter} steps after {scc_iters} charge iterations ({total_omm_iters} orbital steps in all), orbital gradient rms={:.2e} (tol {tol:.1e}), last charge change rms={:.2e}, n_atom={n_atom}. The number of steps grows as the gap closes; metals need the dense solver with Fermi smearing.", last.1, last.0
+            )));
         }
 
         // Compute W_hs ONCE after SCC converges, then read converged (D_hs, W_hs, H_scc)
@@ -1840,8 +1932,8 @@ impl OmmDftbEngine {
         };
         e_series.push(self.energy + kinetic(&vel));
 
-        // Time-reversible XL-BOMD-style charge predictor (Niklasson / Verlet charge extrapolation)
-        // used ONLY as an initial guess for tight-tolerance converged SCC -> 100% symplectic!
+        // Initial guess for the SCC: linear extrapolation q = 2 q_n - q_{n-1} of CONVERGED charges.
+        // This is not XL-BOMD (no auxiliary charge dynamics): energy conservation rests on the SCC tolerance.
         let mut q_prev = self.charges.clone();
         let mut has_q_prev = false;
 
@@ -1886,14 +1978,58 @@ impl OmmDftbEngine {
         Ok((e_series, tot_omm as f64 / n_steps.max(1) as f64, elapsed_ms / n_steps.max(1) as f64))
     }
 
+    /// Dense f64 SCC state at the current geometry, warm-started from this engine's charges.
+    /// `kt > 0` gives Fermi occupations, which the OMM state (integer occupation) cannot represent.
+    pub fn cpu_central_state(&self, kt: f64) -> Result<(DftbCpu, CpuSccResult)> {
+        let mut cpu = DftbCpu::new(self.sk.clone(), self.species.clone())?;
+        cpu.use_broyden(0.2);
+        cpu.set_smearing(kt);
+        cpu.update_geometry(&self.coords)?;
+        cpu.set_charges(&self.charges);
+        cpu.solve_scc(150, 1e-9)?;
+        let res = cpu.build_result();
+        Ok((cpu, res))
+    }
+
+    /// Dense analytic Hessian (f64, CPU) at the current geometry; `kt` in Hartree, 0 = integer occupation.
+    pub fn compute_hessian_dense(&self, kt: f64, cfg: DenseHessianConfig) -> Result<DenseHessianResult> {
+        let (cpu, res) = self.cpu_central_state(kt)?;
+        compute_dense_hessian(&cpu, &res, &self.repulsive, cfg)
+    }
+
+    /// Finite-T resolvent Hessian. D, W, V, Δq and μ all come from the smeared f64 state; combining the
+    /// finite-T contour with the T=0 OMM density would differentiate no energy function at all.
+    fn compute_hessian_resolvent_smeared(&self, cfg: ResolventHessianConfig) -> Result<ResolventHessianResult> {
+        let (cpu, res) = self.cpu_central_state(cfg.kt)?;
+        let n_atom = cpu.n_atoms;
+        let (row_ptr, col_idx) = block_pattern(&cpu);
+        let bsr = |m: &DMatrix<f64>, dummy: f64| Bsr4Matrix {
+            n_atom,
+            row_ptr: row_ptr.clone(),
+            col_idx: col_idx.clone(),
+            values: pack_blocks(m, &cpu.ctx, &row_ptr, &col_idx, dummy).iter().map(|&x| x as f32).collect(),
+        };
+        let dq0: Vec<f64> = (0..n_atom).map(|a| res.charges[a] - res.q0[a]).collect();
+        let v0: Vec<f64> = (0..n_atom).map(|a| (0..n_atom).map(|b| cpu.gamma_mat[a * n_atom + b] * dq0[b]).sum()).collect();
+        let gap = res.eigenvalues[cpu.n_occ] - res.eigenvalues[cpu.n_occ - 1];
+        compute_full_scc_resolvent_hessian(
+            &self.gpu, &cpu.ctx, &cpu.gamma_table, &self.repulsive, &self.coords,
+            &bsr(&res.h_scc, 2.0), &bsr(&res.s, 1.0), &bsr(&res.density, 0.0), &bsr(&res.edm, 0.0),
+            &dq0, &v0, &cpu.gamma_mat, res.eigenvalues[0], res.mu, gap, cfg,
+        )
+    }
+
     pub fn compute_hessian_resolvent(
         &self,
         cfg: ResolventHessianConfig,
     ) -> Result<ResolventHessianResult> {
+        if cfg.kt > 0.0 {
+            return self.compute_hessian_resolvent_smeared(cfg);
+        }
         let (e_min, e_homo, e_lumo) =
             self.omm.spectral_bounds(&self.h_scc_bsr, &self.s_bsr, &self.ctx.atom_n_orb)?;
         let mu = 0.5 * (e_homo + e_lumo);
-        let gap = (e_lumo - e_homo).max(1e-3);
+        let gap = e_lumo - e_homo;
         let dq0: Vec<f64> = (0..self.species.len())
             .map(|a| self.charges[a] - self.q0[a])
             .collect();

@@ -3519,6 +3519,36 @@ fn run_omm_vibrations_impl(name: &str, n_poles: INT, kt: f64, tol: f64, out_freq
             .unwrap_or_else(|e| panic!("omm_vibrations '{name}': {e}"));
         (r, eng.species.clone())
     });
+    let mode_tag = if kt > 0.0 { format!("kT={kt:.4}Ha") } else { "T=0".to_string() };
+    let detail = format!(
+        "resolvent {mode_tag} displaced={}/{} | total={:.1}ms [setup={:.1}, explicit={:.1}, gpu_res={:.1}, schur={:.1}] | chi_asym={:.2e} worst_res={:.2e}",
+        res.n_displaced, species.len(), res.total_ms, res.setup_derivs_ms, res.explicit_hess_ms, res.gpu_resolvent_ms, res.schur_solve_ms,
+        res.chi_asym_rel, res.worst_pole_res
+    );
+    res.total_ms + report_vibrations(name, &detail, &species, &res.hess_scc, out_freq_path)
+}
+
+/// Dense analytic Hessian (f64 CPU sum over states). `kt` in Hartree, 0 = integer occupation.
+fn rhai_omm_vibrations_dense(name: &str, kt: f64, out_freq_path: &str) -> f64 {
+    let (res, species, wall_ms) = with_omm(|m| {
+        let eng = m
+            .get(name)
+            .unwrap_or_else(|| panic!("omm_vibrations_dense '{name}': no engine"));
+        let t0 = std::time::Instant::now();
+        let r = eng
+            .compute_hessian_dense(kt, Default::default())
+            .unwrap_or_else(|e| panic!("omm_vibrations_dense '{name}': {e}"));
+        (r, eng.species.clone(), t0.elapsed().as_secs_f64() * 1e3)
+    });
+    let detail = format!(
+        "dense f64 kT={kt:.4}Ha displaced={}/{} gap={:.3}eV | wall={wall_ms:.1}ms (central SCC {:.1}) [geometry={:.1}, pairs={:.1}, blas={:.1}, schur={:.1}] | chi_asym={:.2e}",
+        res.n_displaced, species.len(), res.gap * 27.2114, wall_ms - res.total_ms, res.geometry_ms, res.pairs_ms, res.blas_ms, res.schur_ms, res.chi_asym_rel
+    );
+    wall_ms + report_vibrations(name, &detail, &species, &res.hess_scc, out_freq_path)
+}
+
+/// Mass-weight, diagonalize, print and optionally write a spectrum; returns the eigensolver time (ms).
+fn report_vibrations(name: &str, detail: &str, species: &[String], hess: &[f64], out_freq_path: &str) -> f64 {
     let n = species.len();
     let dim = 3 * n;
     let inv_sqrt_m: Vec<f64> = species
@@ -3540,13 +3570,12 @@ fn run_omm_vibrations_impl(name: &str, n_poles: INT, kt: f64, tol: f64, out_freq
     let mut mw = nalgebra::DMatrix::zeros(dim, dim);
     for i in 0..dim {
         for j in 0..dim {
-            let h_sym = 0.5 * (res.hess_scc[i * dim + j] + res.hess_scc[j * dim + i]);
+            let h_sym = 0.5 * (hess[i * dim + j] + hess[j * dim + i]);
             mw[(i, j)] = h_sym * inv_sqrt_m[i] * inv_sqrt_m[j];
         }
     }
-    let eig = nalgebra::SymmetricEigen::new(mw);
-    let mut freqs: Vec<f64> = eig
-        .eigenvalues
+    let (evals, _) = rust_dftb::core::eigh::symmetric_eigh(mw).unwrap_or_else(|e| panic!("vibrations '{name}': {e}"));
+    let mut freqs: Vec<f64> = evals
         .iter()
         .map(|&ev| {
             if ev >= 0.0 {
@@ -3559,12 +3588,13 @@ fn run_omm_vibrations_impl(name: &str, n_poles: INT, kt: f64, tol: f64, out_freq
     freqs.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let eig_ms = t_eig.elapsed().as_secs_f64() * 1e3;
     let n_imag = freqs[6..].iter().filter(|&&f| f < 0.0).count();
-    let mode_tag = if kt > 0.0 { format!("kT={kt:.4}Ha") } else { "T=0".to_string() };
     eprintln!(
-        "[omm_vibrations '{name}' {mode_tag}] N={n} dim={dim} | total={:.1}ms [setup={:.1}, explicit={:.1}, gpu_res={:.1}, schur={:.1}] + eig={eig_ms:.1}ms | chi_asym={:.2e} worst_res={:.2e} | n_imag={n_imag} min_vib={:.1} max_vib={:.1} cm^-1",
-        res.total_ms, res.setup_derivs_ms, res.explicit_hess_ms, res.gpu_resolvent_ms, res.schur_solve_ms,
-        res.chi_asym_rel, res.worst_pole_res, freqs[6], freqs[dim - 1]
+        "[vibrations '{name}'] N={n} dim={dim} {detail} + eig={eig_ms:.1}ms | n_imag={n_imag} min_vib={:.1} max_vib={:.1} cm^-1",
+        freqs[6], freqs[dim - 1]
     );
+    if n_imag > 0 {
+        eprintln!("[vibrations '{name}'] WARNING: {n_imag} imaginary modes: the geometry is not a minimum, relax it before using this spectrum.");
+    }
     if !out_freq_path.is_empty() {
         let mut s = String::new();
         for (i, f) in freqs.iter().enumerate() {
@@ -3573,7 +3603,7 @@ fn run_omm_vibrations_impl(name: &str, n_poles: INT, kt: f64, tol: f64, out_freq
         std::fs::write(out_freq_path, s)
             .unwrap_or_else(|e| panic!("omm_vibrations: write '{out_freq_path}': {e}"));
     }
-    res.total_ms + eig_ms
+    eig_ms
 }
 
 fn rhai_omm_vibrations(name: &str, n_poles: INT, tol: f64, out_freq_path: &str) -> f64 {
@@ -4107,6 +4137,7 @@ fn main() {
     engine.register_fn("omm_md_nve", rhai_omm_md_nve);
     engine.register_fn("omm_vibrations", rhai_omm_vibrations);
     engine.register_fn("omm_vibrations_smeared", rhai_omm_vibrations_smeared);
+    engine.register_fn("omm_vibrations_dense", rhai_omm_vibrations_dense);
     engine.register_fn("assert_finite", rhai_assert_finite);
     engine.register_fn("assert_close", rhai_assert_close);
     engine.register_fn("die", rhai_die);
