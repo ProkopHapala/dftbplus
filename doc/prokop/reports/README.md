@@ -71,3 +71,6 @@ overcome, and open issues. Chronological order.
   propagated in time, ~5 matrix products in one launch. GC 43 us per molecule on a GTX 1650 (Jacobi 297 us, one CPU core
   ~1500 us). Ideas for further speedup and for ~1000-atom nanocrystals. §7-8: full MD step of
   nanocrystals, Si849 78 ms, Si279 5.7 ms; §9: coupled molecules (4096 waters 11.6 ms/step), start without diagonalization, localized orbitals (one CPU diagonalization: 11-13 s, 0.2 s).
+- **2026-12-24_newton_step_in_gpaw_lessons.md** — one-pass Newton orbitals used as SCF eigensolver in GPAW:
+  ageing frame, missing commutator (second-order error of `refine_once` with finite eta), level crossings; negative
+  result: the commutator does not make in-step rotation stable in shadow MD, keep `shadow_refresh`.
