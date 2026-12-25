@@ -250,6 +250,9 @@ pub struct OmmSolver {
     k_cg_p: Kernel,
     k_extract_dw: Kernel,
     k_mulliken: Kernel,
+    k_mask: Kernel,
+    support_buf: Buffer<u8>, // 0/1 per element of C; allocated by the first `set_support`
+    support_on: bool,
     // Persistent device buffers (zero allocations in hot loops!)
     atom_n_orb_buf: Buffer<u8>,
     inv_diag_buf: Buffer<f32>,
@@ -430,6 +433,11 @@ impl OmmSolver {
             .program(&program).name("omm_mulliken_hs").queue(queue)
             .arg(n_atom as u32).arg(&dummy_u32).arg(&d_hs_buf).arg(&dummy_f32).arg(&q_out_buf)
             .build().map_err(map_ocl_err)?;
+        let support_buf = Buffer::<u8>::builder().queue(gpu.runtime().queue().clone()).len(1).build().map_err(map_ocl_err)?;
+        let k_mask = Kernel::builder()
+            .program(&program).name("omm_mask").queue(gpu.runtime().queue().clone())
+            .arg(mat_len as u32).arg(&support_buf).arg(&g_buf)
+            .build().map_err(map_ocl_err)?;
 
         Ok(Self {
             n_atom,
@@ -454,6 +462,9 @@ impl OmmSolver {
             k_cg_p,
             k_extract_dw,
             k_mulliken,
+            k_mask,
+            support_buf,
+            support_on: false,
             atom_n_orb_buf,
             inv_diag_buf,
             c_buf,
@@ -483,6 +494,31 @@ impl OmmSolver {
     }
 
     pub fn is_initialized(&self) -> bool { self.initialized }
+    pub fn n_occ(&self) -> usize { self.n_occ }
+
+    /// Start orbitals from the host, row-major `[n_atom*4, n_occ]`: the entry point of any guess (Lewis, rotated, learned).
+    pub fn write_c(&mut self, c: &[f32]) -> Result<()> {
+        assert_eq!(c.len(), self.n_orb * self.n_occ, "OmmSolver::write_c: {} values for {} x {}", c.len(), self.n_orb, self.n_occ);
+        self.c_buf.write(c).enq().map_err(map_ocl_err)?;
+        self.initialized = true;
+        Ok(())
+    }
+    pub fn read_c(&self) -> Result<Vec<f32>> {
+        let mut c = vec![0.0f32; self.n_orb * self.n_occ];
+        self.c_buf.read(&mut c).enq().map_err(map_ocl_err)?;
+        Ok(c)
+    }
+    /// Confine every orbital to its support (0/1, layout of C); `None`: no confinement. C must already vanish outside.
+    pub fn set_support(&mut self, mask: Option<&[u8]>) -> Result<()> {
+        self.support_on = mask.is_some();
+        let Some(m) = mask else { return Ok(()) };
+        assert_eq!(m.len(), self.n_orb * self.n_occ, "OmmSolver::set_support: {} values for {} x {}", m.len(), self.n_orb, self.n_occ);
+        if self.support_buf.len() != m.len() {
+            self.support_buf = Buffer::<u8>::builder().queue(self.c_buf.default_queue().expect("c_buf has a queue").clone()).len(m.len()).build().map_err(map_ocl_err)?;
+            self.k_mask.set_arg(1, &self.support_buf).map_err(map_ocl_err)?;
+        }
+        self.support_buf.write(m).enq().map_err(map_ocl_err)
+    }
 
     /// Microbenchmark the GPU reduction kernels (`omm_grad_dots` and `omm_quartic_coeffs`)
     /// under this solver's `ReductionPrec` (`F32` / `Df64` / `F64`). Returns `(grad_us, quartic_us)`.
@@ -761,6 +797,10 @@ impl OmmSolver {
                 self.n_orb, n_occ, n_occ, 1,
                 &self.hc_buf, &self.sc_buf, &self.o0_buf, &self.h0_buf, &self.g_buf,
             )?;
+
+            if self.support_on {
+                unsafe { self.k_mask.cmd().global_work_size(mat_len).enq().map_err(map_ocl_err)?; }
+            }
 
             // 2. GPU reduction of (g2, g_dot_z, pr_num) + copy G -> G_prev (reads 1.5 KB!)
             self.k_grad_dots.set_arg(2, if cg.k > 0 && cg.gz > 0.0 { 1u32 } else { 0u32 }).map_err(map_ocl_err)?;
@@ -1280,6 +1320,8 @@ pub struct OmmDftbEngine {
     topo_col_idx: Vec<u32>,
 }
 
+fn scc_verbose() -> bool { std::env::var_os("RUST_DFTB_SCC_VERBOSE").is_some() }
+
 fn atomic_mass_amu(sym: &str) -> f64 {
     match sym {
         "H" => 1.00794,
@@ -1604,11 +1646,10 @@ impl OmmDftbEngine {
         omm_max_iter: usize,
     ) -> Result<(usize, usize)> {
         let n_atom = self.species.len();
-        let nblock = self.dev_nblock;
         let mut total_omm_iters = 0usize;
         let mut scc_iters = 0usize;
         let was_cold = !self.omm.is_initialized();
-        let verbose = std::env::var_os("RUST_DFTB_SCC_VERBOSE").is_some();
+        let verbose = scc_verbose();
         let q_switch = q_tol.max(Q_RMS_DIRECT);
         let mut last = (f64::INFINITY, f64::INFINITY); // (charge rms, orbital gradient rms)
         let mut near = false;
@@ -1637,14 +1678,27 @@ impl OmmDftbEngine {
         }
 
         self.charges.copy_from_slice(&self.q_out_host);
-        let tol = 0.25 * omm_grad_tol;
+        let steps = self.minimize_total_energy(0.25 * omm_grad_tol, 0.0, omm_max_iter)?;
+        self.energy_and_forces()?;
+        Ok((scc_iters, total_omm_iters + steps))
+    }
+
+    /// Phase 2 alone: minimize E[C, q[C]] from the present C and charges; H follows the charges at every orbital step.
+    /// Converged: orbital gradient rms below `tol`, or (if `e_tol` > 0) the last `E_WINDOW` steps together lowered the energy by less than `e_tol` [Ha].
+    /// Truncated orbitals need the second test: turning them among each other hardly changes the energy, and the gradient of these modes decays very slowly.
+    pub fn minimize_total_energy(&mut self, tol: f64, e_tol: f64, max_iter: usize) -> Result<usize> {
+        const E_WINDOW: usize = 10;
+        let (n_atom, verbose) = (self.species.len(), scc_verbose());
+        let mut total_omm_iters = 0usize;
+        let mut last = (f64::INFINITY, f64::INFINITY); // (charge rms, orbital gradient rms)
+        let mut gain = [f64::INFINITY; E_WINDOW];
         let mut cg = OmmCg::default();
         let mut converged = false;
-        for it in 0..=omm_max_iter {
+        for it in 0..=max_iter {
             self.update_h_scc_dev()?;
             let st = self.orbital_steps(tol, tol, 1, &mut cg)?;
             last.1 = st.grad_rms;
-            if st.converged {
+            if st.converged || gain.iter().sum::<f64>() < e_tol {
                 self.charges_from_orbitals()?; // same C; refreshes H_occ = CᵀHC for the energy-weighted density
                 converged = true;
                 break;
@@ -1670,15 +1724,22 @@ impl OmmDftbEngine {
                 self.omm.shift_along_p((best - cg.scale) * a_fix)?;
                 last.0 = self.charges_from_orbitals()?;
             }
+            gain[it % E_WINDOW] = -0.5 * cg.c1 * best * a_fix; // of the quadratic model along the step
             cg.scale = best;
             self.charges.copy_from_slice(&self.q_out_host);
         }
         if !converged {
             return Err(DftbError::SccNotConverged(format!(
-                "OMM total-energy minimization: {omm_max_iter} steps after {scc_iters} charge iterations ({total_omm_iters} orbital steps in all), orbital gradient rms={:.2e} (tol {tol:.1e}), last charge change rms={:.2e}, n_atom={n_atom}. The number of steps grows as the gap closes; metals need the dense solver with Fermi smearing.", last.1, last.0
+                "OMM total-energy minimization: {max_iter} steps, energy gain of the last {E_WINDOW}: {:.1e} Ha, orbital gradient rms={:.2e} (tol {tol:.1e}), last charge change rms={:.2e}, n_atom={n_atom}. The number of steps grows as the gap closes; metals need the dense solver with Fermi smearing.", gain.iter().sum::<f64>(), last.1, last.0
             )));
         }
 
+        Ok(total_omm_iters)
+    }
+
+    /// Energy and forces of the present orbitals and charges.
+    pub fn energy_and_forces(&mut self) -> Result<()> {
+        let (n_atom, nblock) = (self.species.len(), self.dev_nblock);
         // Compute W_hs ONCE after SCC converges, then read converged (D_hs, W_hs, H_scc)
         self.omm.finish_w_hs_after_scc(nblock, &self.block_row_buf, &self.col_idx_buf)?;
         let vlen = nblock * BS2;
@@ -1788,7 +1849,7 @@ impl OmmDftbEngine {
                 self.forces[i][d] += f_rep[i][d] + f_dc[i][d];
             }
         }
-        Ok((scc_iters, total_omm_iters))
+        Ok(())
     }
 
     pub fn relax_fire(

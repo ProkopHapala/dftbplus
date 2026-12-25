@@ -174,13 +174,16 @@ __kernel __attribute__((reqd_work_group_size(LSZ, 1, 1))) void shadow_orbital_st
 
 // Every ~10 steps: rotate the whole history (and U) by the same Q = 1 + K + K K/2, K = M de/(de^2 + ETA^2) inside the occupied and the
 // virtual block, so that these blocks of A stay nearly diagonal. Products only. Uses A and R left by the last step.
+// The clean-up of Q converges only for |K| < 1.68 (conjugated molecules reach 2.2 and blew up): K is shortened to |K| <= KMAX, the rest is
+// rotated at the next refresh. Bound: |K|^2 <= largest row sum of |Kt K|.
 #define ETA 0.1f
+#define KMAX 1.0f
 __kernel __attribute__((reqd_work_group_size(LSZ, 1, 1))) void shadow_refresh(__global float* hist, __global float* U_, __global float* wrk)
 {
     const int sys = get_group_id(0), lid = get_local_id(0);
     const int nn = N * N, off = sys * nn;
     __global float *T = wrk + 5 * off, *A = T + nn, *R = A + nn, *K = R + nn, *F = K + nn;
-    __local float P[TK * LS], Q[TK * LS], eps[LN + 4];
+    __local float P[TK * LS], Q[TK * LS], eps[LN + 4], red[LSZ];
     const int gi8 = (lid / NB) * 8, gj8 = (lid % NB) * 8, insq = lid < NB * NB;
     float8 acc8[8];
     for (int i = lid; i < N; i += LSZ) eps[i] = A[i * N + i] / (1.0f - R[i * N + i]);
@@ -194,11 +197,17 @@ __kernel __attribute__((reqd_work_group_size(LSZ, 1, 1))) void shadow_refresh(__
         if (insq) ACC88(acc8, P, P)
         LFENCE;
     }
-    EACH88(K[i * N + j] = (i == j ? 1.0f : 0.0f) + T[i * N + j] - 0.5f * v;)
+    EACH88(F[i * N + j] = v;)
     FENCE;
-    // two Newton-Schulz passes Q <- Q (3 - Qt Q)/2: a non-orthogonal Q destroys the orbitals after ~600 fs
-    for (int it = 0; it < 2; ++it) {
-        __global float *X = it ? F : K, *Y = it ? K : F;
+    { float w = 0.0f; for (int i = lid; i < N; i += LSZ) { float s = 0.0f; for (int j = 0; j < N; ++j) s += fabs(F[i * N + j]); w = fmax(w, s); } red[lid] = w; }
+    LFENCE;
+    float k2 = 0.0f; for (int i = 0; i < LSZ; ++i) k2 = fmax(k2, red[i]);
+    const float sc = k2 > KMAX * KMAX ? KMAX / sqrt(k2) : 1.0f;
+    for (int e = lid; e < nn; e += LSZ) K[e] = (e / N == e % N ? 1.0f : 0.0f) + sc * T[e] - 0.5f * sc * sc * F[e];
+    FENCE;
+    // three Newton-Schulz passes Q <- Q (3 - Qt Q)/2 (error 0.1 -> 1e-6): a non-orthogonal Q destroys the orbitals after ~600 fs. The result is in F
+    for (int it = 0; it < 3; ++it) {
+        __global float *X = it & 1 ? F : K, *Y = it & 1 ? K : F;
         ZERO(acc8, float8);
         for (int k0 = 0; k0 < N; k0 += TK) {
             STAGE(P, N, N, E4(X, gk, m)) LFENCE;
@@ -220,7 +229,7 @@ __kernel __attribute__((reqd_work_group_size(LSZ, 1, 1))) void shadow_refresh(__
         __global float* X = s < HK ? hist + HK * off + s * nn : U_ + off;
         ZERO(acc8, float8);
         for (int k0 = 0; k0 < N; k0 += TK) {
-            STAGE_T(P, N, N, X) STAGE(Q, N, N, E4(K, gk, m)) LFENCE;
+            STAGE_T(P, N, N, X) STAGE(Q, N, N, E4(F, gk, m)) LFENCE;
             if (insq) ACC88(acc8, P, Q)
             LFENCE;
         }

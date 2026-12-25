@@ -433,6 +433,72 @@ pub fn build_armchair_ribbon(
     st
 }
 
+/// H-terminated ribbon with long armchair edges: `rows` zigzag rows along y, `width` cells across (2*width dimer lines).
+/// `build_zigzag_ribbon` leaves corner carbons with one C neighbour (radicals after passivation); they are removed here.
+pub fn build_armchair_closed(rows: usize, width: usize, a_cc: f64) -> NanoStructure {
+    let mut x = build_zigzag_ribbon(rows, width, false, false, a_cc).positions;
+    let near = |a: &[f64; 3], b: &[f64; 3]| { let d = (a[0] - b[0]).hypot(a[1] - b[1]); d > 0.1 && d < 1.2 * a_cc };
+    loop {
+        let keep: Vec<[f64; 3]> = x.iter().filter(|a| x.iter().filter(|b| near(a, b)).count() >= 2).copied().collect();
+        if keep.len() == x.len() { break; }
+        x = keep;
+    }
+    let mut st = NanoStructure::new();
+    for p in &x { st.add_atom(Element::C, *p); }
+    for i in 0..x.len() { for j in 0..i { if near(&x[i], &x[j]) { st.add_bond(j, i); } } }
+    passivate_edges(&mut st, a_cc);
+    st
+}
+
+/// Planar trans-polyacetylene H-(CH=CH)n-H, bonds 1.36 / 1.44 Å.
+pub fn build_polyacetylene(n: usize) -> NanoStructure {
+    let mut st = NanoStructure::new();
+    let (mut p, a) = ([0.0f64; 2], 30f64.to_radians());
+    for i in 0..2 * n {
+        st.add_atom(Element::C, [p[0], p[1], 0.0]);
+        let s = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let q = [p[0], p[1] - s * 1.09];
+        st.add_atom(Element::H, [q[0], q[1], 0.0]);
+        if i == 0 { st.add_atom(Element::H, [p[0] - 1.09 * a.cos(), p[1] + 1.09 * a.sin(), 0.0]); }
+        if i == 2 * n - 1 { st.add_atom(Element::H, [p[0] + 1.09 * a.cos(), p[1] - 1.09 * a.sin(), 0.0]); }
+        let b = if i % 2 == 0 { 1.36 } else { 1.44 };
+        p = [p[0] + b * a.cos(), p[1] + s * b * a.sin()];
+    }
+    st
+}
+
+/// Linear polyyne H-(C≡C)n-H along x, bonds 1.23 / 1.35 Å.
+pub fn build_polyyne(n: usize) -> NanoStructure {
+    let mut st = NanoStructure::new();
+    st.add_atom(Element::H, [-1.07, 0.0, 0.0]);
+    let mut x = 0.0;
+    for i in 0..2 * n {
+        st.add_atom(Element::C, [x, 0.0, 0.0]);
+        if i + 1 < 2 * n { x += if i % 2 == 0 { 1.23 } else { 1.35 }; }
+    }
+    st.add_atom(Element::H, [x + 1.07, 0.0, 0.0]);
+    st
+}
+
+/// Replace every `every`-th C that carries exactly one H (and at least one heavy neighbour) by N and drop the H. The number of
+/// electrons does not change. Bond list is dropped. Returns the number of substitutions.
+pub fn substitute_ch_by_n(st: &mut NanoStructure, every: usize) -> usize {
+    assert!(every > 0, "substitute_ch_by_n: every = 0");
+    let d = |a: usize, b: usize| (0..3).map(|k| (st.positions[a][k] - st.positions[b][k]).powi(2)).sum::<f64>().sqrt();
+    let (mut drop, mut subst, mut seen) = (vec![false; st.natom()], Vec::new(), 0);
+    for i in 0..st.natom() {
+        if st.elements[i] != Element::C { continue; }
+        let h: Vec<usize> = (0..st.natom()).filter(|&j| st.elements[j] == Element::H && d(i, j) < 1.3).collect();
+        if h.len() == 1 { if seen % every == every / 2 { drop[h[0]] = true; subst.push(i); } seen += 1; }
+    }
+    for &i in &subst { st.elements[i] = Element::N; }
+    let keep: Vec<usize> = (0..st.natom()).filter(|&i| !drop[i]).collect();
+    st.elements = keep.iter().map(|&i| st.elements[i]).collect();
+    st.positions = keep.iter().map(|&i| st.positions[i]).collect();
+    st.bonds.clear();
+    subst.len()
+}
+
 /// Build a rectangular graphene sheet (supercell).
 ///
 /// `nx`, `ny`: number of unit cells in each lattice direction.

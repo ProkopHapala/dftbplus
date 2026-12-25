@@ -20,14 +20,11 @@
 
 #define A2B       1.889726133f   // Å → Bohr
 #define G_TAU     3.2f
-#define G_C0      0.6875f
-#define G_C1      0.1875f
-#define G_C2      0.020833333333333333f
-#define G_HUBDIFF 1.0e-4f
+#define G_HUBDIFF 0.1f         // below: series in (u1-u2)², see gamma_near
 #define G_RMIN    1.0e-2f        // MIN_NEIGH_DIST (Å) — also excludes j == i
 #define G_RTOL    1.0e-10f       // TOL_SAME_DIST (Bohr)
 
-// Short-range screening S(r) for |u1−u2| ≥ MIN_HUB_DIFF: the sum
+// Short-range screening S(r) for |u1−u2| ≥ G_HUBDIFF: the sum
 // sub(tau1,tau2) + sub(tau2,tau1) of gamma.rs::gamma_sub_exprn.
 inline float gamma_sub(float r, float t1, float t2) {
     const float dt2 = t1 * t1 - t2 * t2;
@@ -39,15 +36,24 @@ inline float gamma_sub(float r, float t1, float t2) {
     return exp(-t1 * r) * (ta - tb);
 }
 
+// Short-range part for NEARLY EQUAL U: S = t·e^(−x)·P(x)/x, x = t·r, t = mean tau, P = p0 + p1·d² + p2·d⁴, d = (tau1−tau2)/(2t); returns (S, dS/dr).
+// The closed form below divides by (tau1²−tau2²)³ and loses its digits in f32: H-N (u differ by 0.011 Ha) was wrong by 0.04 eV.
+// p0 is the equal-U formula. Truncation error for H, C, N, O (|u1−u2| ≤ 0.076) < 1e-6 eV; the closed form is safe from 0.1 Ha on (~1e-5 eV).
+inline float2 gamma_near(float r, float u1, float u2) {
+    const float t = G_TAU * 0.5f * (u1 + u2), d = (u1 - u2) / (u1 + u2), d2 = d * d, x = t * r;
+    const float c1 = 11.0f / 16 + d2 * (3.0f / 8 - d2 / 16), c2 = 3.0f / 16 + d2 * (3.0f / 8 - d2 / 16), c3 = 1.0f / 48 + d2 * 5.0f / 32, c4 = d2 / 32 + d2 * d2 / 48, c5 = d2 / 480 + d2 * d2 * 19.0f / 1920, c6 = d2 * d2 / 640, c7 = d2 * d2 / 13440;
+    const float P = 1 + x * (c1 + x * (c2 + x * (c3 + x * (c4 + x * (c5 + x * (c6 + x * c7)))))), dP = c1 + x * (2 * c2 + x * (3 * c3 + x * (4 * c4 + x * (5 * c5 + x * (6 * c6 + x * 7 * c7)))));
+    const float e = t * exp(-x) / x;
+    return (float2)(e * P, t * e * (dP - P - P / x));
+}
+
 // γ(r, u1, u2) in Hartree — r in Bohr. On-site (r→0) returns the mean U,
 // matching gamma_full's r < TOL_SAME_DIST branch (covers j == i).
 inline float gamma_eval(float r, float u1, float u2) {
     if (r < G_RTOL) return 0.5f * (u1 + u2);
     float s;
     if (fabs(u1 - u2) < G_HUBDIFF) {
-        const float tau = G_TAU * 0.5f * (u1 + u2);
-        const float e = exp(-tau * r);
-        s = e * (1.0f / r + G_C0 * tau + G_C1 * r * tau * tau + G_C2 * r * r * tau * tau * tau);
+        s = gamma_near(r, u1, u2).x;
     } else {
         s = gamma_sub(r, G_TAU * u1, G_TAU * u2) + gamma_sub(r, G_TAU * u2, G_TAU * u1);
     }
@@ -72,11 +78,7 @@ inline float gamma_sub_prime(float r, float t1, float t2) {
 inline float gamma_prime_eval(float r, float u1, float u2) {
     float sp;
     if (fabs(u1 - u2) < G_HUBDIFF) {
-        const float tau = G_TAU * 0.5f * (u1 + u2);
-        const float e = exp(-tau * r);
-        const float poly = 1.0f / r + G_C0 * tau + G_C1 * r * tau * tau + G_C2 * r * r * tau * tau * tau;
-        const float poly_p = -1.0f / (r * r) + G_C1 * tau * tau + 2.0f * G_C2 * r * tau * tau * tau;
-        sp = -tau * e * poly + e * poly_p;
+        sp = gamma_near(r, u1, u2).y;
     } else {
         sp = gamma_sub_prime(r, G_TAU * u1, G_TAU * u2) + gamma_sub_prime(r, G_TAU * u2, G_TAU * u1);
     }

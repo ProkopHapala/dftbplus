@@ -1424,3 +1424,91 @@ fn cpu_water_time() {
 #[test]
 #[ignore = "uses the GPU for seconds"]
 fn gpu_droplet_4096() { gpu_droplet(16, 60); }
+
+/// Shadow method on a GIVEN path of geometries, for the comparison with localized orbitals (scripts/LBO_ML/shadow_compare.py). SHADOW_PATH = text file: "atoms frames measured_from", species line, coordinates [Å] of all frames.
+/// SHADOW_CFG = "mol": the engine for molecules (GpuDftb::shadow_step, dense, batch 1), one step per geometry. Otherwise ShadowSolid with "inner r_precond steps": steps = 0: one shadow step per geometry with extrapolated charges and orbitals; k > 0: k steps per geometry from the last orbitals, no history (for jumps), charges improved with the response kernel in between.
+/// Writes the forces [Ha/Å] of all frames to SHADOW_PATH.f; a frame after a failure is written as NaN.
+#[test]
+#[ignore = "driven by scripts/LBO_ML/shadow_compare.py"]
+fn shadow_on_path() {
+    use rust_dftb::methods::sparse::{gpu_sparse::{SparseBsr4Config, SparseBsr4Gpu}, shadow_solid::{ShadowSolid, ShadowSolidConfig}};
+    let file = std::env::var("SHADOW_PATH").expect("SHADOW_PATH");
+    let cfg = std::env::var("SHADOW_CFG").expect("SHADOW_CFG");
+    let mol = cfg == "mol";
+    let cfg: Vec<f64> = if mol { vec![1.0, 1.0, 0.0] } else { cfg.split_whitespace().map(|x| x.parse().unwrap()).collect() };
+    let (inner, rp, sub) = (cfg[0] as usize, cfg[1], cfg[2] as usize);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut l = text.lines();
+    let h: Vec<usize> = l.next().unwrap().split_whitespace().map(|x| x.parse().unwrap()).collect();
+    let (na, nf, from) = (h[0], h[1], h[2]);
+    let sp: Vec<String> = l.next().unwrap().split_whitespace().map(|x| x.to_string()).collect();
+    let v: Vec<f64> = l.flat_map(|x| x.split_whitespace()).map(|x| x.parse().unwrap()).collect();
+    assert_eq!((sp.len(), v.len()), (na, 3 * na * nf), "{file}: wrong size");
+    let frame = |k: usize| -> Vec<[f64; 3]> { (0..na).map(|i| std::array::from_fn(|c| v[3 * (k * na + i) + c])).collect() };
+    let base = std::env::var("RUST_DFTB_SLAKOS_ROOT").unwrap_or_else(|_| "/home/prokophapala/SIMULATIONS/dftbplus/slakos".into());
+    let dir = format!("{base}/mio/mio-1-1");
+    let mut names: Vec<String> = Vec::new();
+    for s in &sp { if !names.contains(s) { names.push(s.clone()); } }
+    let rep = parse_all_repulsive(&dir, &names, names.len()).unwrap();
+    let mut cpu = DftbCpu::new(load_sk_for_species(&dir, &sp).unwrap(), sp.clone()).unwrap();
+    let (q0, x0) = (cpu.q0.clone(), frame(0));
+    if mol {
+        let mut s = Sys { dir: dir.clone(), sp: sp.clone(), crd: x0.clone(), mass: Vec::new(), rep, cpu };
+        s.cpu.use_broyden(0.2);
+        s.cpu.update_geometry(&x0).unwrap();
+        let q = full_scc(&mut s, &q0).2;
+        let k = kernel(&mut s, &q).transpose().as_slice().to_vec();
+        let mut e = GpuDftb::new(load_sk_for_species(&dir, &sp).unwrap(), &dir, sp.clone(), x0, 1).unwrap();
+        e.set_smearing(0.0);
+        e.set_charges(&q.iter().map(|&a| a as f32).collect::<Vec<_>>()).unwrap();
+        let mut out = e.eval(true).unwrap().forces.unwrap();
+        e.shadow_start().unwrap();
+        let mut xl = XlCharges::new(na, &q, Some(k)).unwrap();
+        let (mut ms, mut fail) = (Vec::new(), "ok".to_string());
+        for f in 1..nf {
+            let x = frame(f);
+            let t = std::time::Instant::now();
+            let n: Vec<f32> = xl.advance().iter().map(|&a| a as f32).collect();
+            match e.shadow_step(&x, &n) { Ok((_, fo, q)) => { xl.feed(|i| q[i] as f64).unwrap(); out.extend(fo); } Err(er) => { fail = format!("FAILED frame {f}: {er}"); break; } }
+            if f >= from { ms.push(t.elapsed().as_secs_f64() * 1e3); }
+        }
+        e.prof_report("shadow_on_path"); // RUST_DFTB_PROF=evt
+        out.resize(3 * na * nf, f32::NAN);
+        std::fs::write(format!("{file}.f"), out.chunks(3).map(|f| format!("{:.9e} {:.9e} {:.9e}\n", f[0], f[1], f[2])).collect::<String>()).unwrap();
+        ms.sort_by(f64::total_cmp);
+        println!("SHADOW settled 0 ms {:.3} median {:.3} {fail}", ms.first().copied().unwrap_or(f64::NAN), ms.get(ms.len() / 2).copied().unwrap_or(f64::NAN));
+        return;
+    }
+    cpu.update_geometry(&x0).unwrap(); cpu.set_charges(&q0); cpu.solve_scc(1, f64::INFINITY).unwrap();
+    let mut g = ShadowSolid::new(SparseBsr4Gpu::new(SparseBsr4Config::default()).unwrap(), &cpu, &rep, &names, ShadowSolidConfig { n_inner: inner, n_exact: 2, r_precond: rp, skin: 0.5 }).unwrap();
+    let (r, n, it) = g.settle(&x0, &q0, 1e-5, 100).unwrap();
+    let k = g.charge_kernel(&x0, &n).unwrap().kernel;
+    let mut xl = XlCharges::new(na, &n, Some(k.clone())).unwrap();
+    g.restart_history().unwrap();
+    g.runtime().prof_reset();
+    let (mut out, mut ms, mut fail, mut nq) = (vec![r.forces], Vec::new(), String::new(), n);
+    for f in 1..nf {
+        let x = frame(f);
+        let t = std::time::Instant::now();
+        let res = if sub == 0 {
+            let n = xl.advance().to_vec();
+            g.step(&x, &n).map(|r| { xl.feed(|i| r.charges[i]).unwrap(); r })
+        } else {
+            let mut last = None;
+            for _ in 0..sub {
+                g.restart_history().unwrap();
+                let r = g.step(&x, &nq);
+                if let Ok(r) = &r { let d: Vec<f64> = r.charges.iter().zip(&nq).map(|(q, n)| q - n).collect(); for i in 0..na { nq[i] += (0..na).map(|j| k[i * na + j] * d[j]).sum::<f64>(); } }
+                let bad = r.is_err(); last = Some(r); if bad { break; }
+            }
+            last.unwrap()
+        };
+        if f >= from { ms.push(t.elapsed().as_secs_f64() * 1e3); }
+        match res { Ok(r) => out.push(r.forces), Err(e) => { fail = format!("frame {f}: {e}"); break; } }
+    }
+    g.runtime().prof_report("shadow_on_path"); // RUST_DFTB_PROF=evt
+    out.resize(nf, vec![[f64::NAN; 3]; na]);
+    std::fs::write(format!("{file}.f"), out.iter().flatten().map(|f| format!("{:.9e} {:.9e} {:.9e}\n", f[0], f[1], f[2])).collect::<String>()).unwrap();
+    ms.sort_by(f64::total_cmp);
+    println!("SHADOW settled {it} ms {:.3} median {:.3} {}", ms.first().copied().unwrap_or(f64::NAN), ms.get(ms.len() / 2).copied().unwrap_or(f64::NAN), if fail.is_empty() { "ok".into() } else { format!("FAILED {fail}") });
+}

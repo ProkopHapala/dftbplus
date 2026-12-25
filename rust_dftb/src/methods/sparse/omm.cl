@@ -763,6 +763,15 @@ __kernel void omm_cg_update_p(
 }
 
 // ============================================================================
+// 8b. Localized orbitals: cut the gradient to the support of each orbital (mask 0/1, same layout as C).
+//     The preconditioner is diagonal, so P and C then stay inside the support without any further cut.
+// ============================================================================
+__kernel void omm_mask(const uint len, __global const uchar* mask, __global float* X) {
+    const size_t gid = get_global_id(0);
+    if (gid < len && !mask[gid]) X[gid] = 0.0f;
+}
+
+// ============================================================================
 // 9. Extract spin-summed D = 2*C*O^-1*C^T and optionally W = 2*C*O^-1*H_occ*O^-1*C^T
 //    on exact M_HS blocks ONLY (100% gather-only, 0 atomics!)
 //    When do_w == 0 (during SCC iterations): skips CW reads & W_hs writes!

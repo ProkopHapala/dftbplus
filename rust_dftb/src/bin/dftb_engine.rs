@@ -117,6 +117,35 @@ fn rhai_build_zigzag(name: &str, width: INT, length: INT, passivate: bool, acc: 
     n
 }
 
+fn rhai_build_polyacetylene(name: &str, n: INT) -> INT {
+    let st = geometry::build_polyacetylene(n as usize);
+    let na = st.natom() as INT;
+    with_state(|s| s.geometries.insert(name.to_string(), st));
+    na
+}
+
+fn rhai_build_armchair(name: &str, rows: INT, width: INT, acc: f64) -> INT {
+    let st = geometry::build_armchair_closed(rows as usize, width as usize, acc);
+    let na = st.natom() as INT;
+    with_state(|s| s.geometries.insert(name.to_string(), st));
+    na
+}
+
+fn rhai_build_polyyne(name: &str, n: INT) -> INT {
+    let st = geometry::build_polyyne(n as usize);
+    let na = st.natom() as INT;
+    with_state(|s| s.geometries.insert(name.to_string(), st));
+    na
+}
+
+/// CH -> N at every `every`-th CH of a stored geometry; returns the number of N.
+fn rhai_substitute_ch_by_n(name: &str, every: INT) -> INT {
+    with_state(|s| {
+        let st = s.geometries.get_mut(name).unwrap_or_else(|| panic!("substitute_ch_by_n: geometry '{name}' not found"));
+        geometry::substitute_ch_by_n(st, every as usize) as INT
+    })
+}
+
 /// Generate a diamond-cubic sphere (Si or C diamond) and store it.
 fn rhai_build_diamond_sphere(
     name: &str,
@@ -3458,6 +3487,70 @@ fn rhai_omm_scc(name: &str) -> f64 {
     })
 }
 
+static OMM_LOCAL: Mutex<Option<HashMap<String, rust_dftb::methods::sparse::omm_local::LocalReference>>> = Mutex::new(None);
+
+/// Untruncated solve + localized orbitals: the reference of `omm_local_test`. Returns the gap in eV, or -1 after printing why there is none.
+fn rhai_omm_local_reference(name: &str) -> f64 {
+    let r = with_omm(|m| {
+        let eng = m.get_mut(name).unwrap_or_else(|| panic!("omm_local_reference '{name}': no engine"));
+        rust_dftb::methods::sparse::omm_local::reference(eng)
+    });
+    let r = match r { Ok(r) => r, Err(e) => { eprintln!("[local '{name}'] FAILED: {e}"); return -1.0; } };
+    eprintln!("{}", r.summary(name));
+    let gap = r.gap_ev;
+    OMM_LOCAL.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.to_string(), r);
+    gap
+}
+
+/// Solve with truncated orbitals and print the errors. Rules: "radii <sigma> <pi> [<lone>]" (Å, <0: unconfined), "energy <Rmin> <Rmax>", "weight <eps>".
+fn rhai_omm_local_test(name: &str, rule: &str) {
+    let g = OMM_LOCAL.lock().unwrap();
+    let r = g.as_ref().and_then(|m| m.get(name)).unwrap_or_else(|| panic!("omm_local_test '{name}': call omm_local_reference first"));
+    with_omm(|m| {
+        let eng = m.get_mut(name).unwrap_or_else(|| panic!("omm_local_test '{name}': no engine"));
+        eprintln!("{}", rust_dftb::methods::sparse::omm_local::test_rule(eng, r, rule).unwrap_or_else(|e| panic!("omm_local_test '{name}' {rule}: {e}")));
+    });
+}
+
+/// Force of the truncated solution against the finite difference of its own energy, at fixed supports.
+fn rhai_omm_local_force_check(name: &str, rule: &str) {
+    let g = OMM_LOCAL.lock().unwrap();
+    let r = g.as_ref().and_then(|m| m.get(name)).unwrap_or_else(|| panic!("omm_local_force_check '{name}': call omm_local_reference first"));
+    with_omm(|m| {
+        let eng = m.get_mut(name).unwrap_or_else(|| panic!("omm_local_force_check '{name}': no engine"));
+        eprintln!("{}", rust_dftb::methods::sparse::omm_local::force_check(eng, r, rule).unwrap_or_else(|e| format!("  {rule} force check FAILED: {e}")));
+    });
+}
+
+/// Energy and force errors of orbitals written by `scripts/LBO_ML/sparse_step.py`, evaluated by the dense engine.
+fn rhai_omm_local_check(name: &str, dir: &str) {
+    with_omm(|m| {
+        let eng = m.get_mut(name).unwrap_or_else(|| panic!("omm_local_check '{name}': no engine"));
+        eprintln!("[local '{name}'] {} atoms, orbitals from {dir}", eng.species.len());
+        rust_dftb::methods::sparse::omm_local::check_orbitals(eng, dir).unwrap_or_else(|e| panic!("omm_local_check '{name}': {e}"));
+    });
+}
+
+/// Write H0, S, gamma, charges and Lewis orbitals as .npy for `n_geom` geometries: the present one (g0) and random displacements from it
+/// (g1.., `amp` Å rms per coordinate). `solve`: self-consistent charges for each; otherwise neutral atoms. The engine returns to the first geometry.
+fn rhai_omm_local_export(name: &str, dir: &str, n_geom: INT, amp: f64, solve: bool) {
+    with_omm(|m| {
+        let eng = m.get_mut(name).unwrap_or_else(|| panic!("omm_local_export '{name}': no engine"));
+        let x0 = eng.coords.clone();
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut u = || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; (s >> 11) as f64 / (1u64 << 53) as f64 };
+        for g in 0..n_geom {
+            let x: Vec<[f64; 3]> = x0.iter().map(|p| std::array::from_fn(|k| if g == 0 { p[k] } else { p[k] + amp * ((0..12).map(|_| u()).sum::<f64>() - 6.0) })).collect();
+            let t0 = std::time::Instant::now();
+            if g > 0 { eng.update_geometry(&x).unwrap_or_else(|e| panic!("omm_local_export '{name}' geometry {g}: {e}")); }
+            if solve { eng.solve_scc_and_forces(40, 1e-6, 3e-6, 300).unwrap_or_else(|e| panic!("omm_local_export '{name}' geometry {g}: {e}")); }
+            rust_dftb::methods::sparse::omm_local::export(eng, &format!("{dir}/g{g}")).unwrap_or_else(|e| panic!("omm_local_export '{name}' geometry {g}: {e}"));
+            eprintln!("[local '{name}'] exported geometry {g}, {} atoms, {:.0} ms", x.len(), t0.elapsed().as_secs_f64() * 1e3);
+        }
+        eng.update_geometry(&x0).unwrap_or_else(|e| panic!("omm_local_export '{name}': {e}"));
+    });
+}
+
 fn rhai_omm_relax_fire(name: &str, max_steps: INT, f_tol: f64) -> f64 {
     let (steps, energy, fmax, ms, crd_out) = with_omm(|m| {
         let eng = m
@@ -4133,6 +4226,15 @@ fn main() {
     engine.register_fn("sparse_eval_p", rhai_sparse_eval_p);
     engine.register_fn("omm_new", rhai_omm_new);
     engine.register_fn("omm_scc", rhai_omm_scc);
+    engine.register_fn("omm_local_reference", rhai_omm_local_reference);
+    engine.register_fn("omm_local_test", rhai_omm_local_test);
+    engine.register_fn("omm_local_export", rhai_omm_local_export);
+    engine.register_fn("omm_local_check", rhai_omm_local_check);
+    engine.register_fn("build_polyacetylene", rhai_build_polyacetylene);
+    engine.register_fn("omm_local_force_check", rhai_omm_local_force_check);
+    engine.register_fn("build_armchair", rhai_build_armchair);
+    engine.register_fn("build_polyyne", rhai_build_polyyne);
+    engine.register_fn("substitute_ch_by_n", rhai_substitute_ch_by_n);
     engine.register_fn("omm_relax_fire", rhai_omm_relax_fire);
     engine.register_fn("omm_md_nve", rhai_omm_md_nve);
     engine.register_fn("omm_vibrations", rhai_omm_vibrations);
