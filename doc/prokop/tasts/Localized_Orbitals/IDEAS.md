@@ -305,7 +305,11 @@ Verbatim: [`Review_4_Astra.md`](Review_4_Astra.md). Formulas checked by us: ener
 | F11 | Causal comparison with shadow: lists, supports, start included | lists and supports done (E48), start missing | partly |
 | G1 | Charge factor per orbital group or atom instead of one number | peptide gains 10-25 % with a larger factor, base pairs lose: one number cannot serve both (E48) | idea |
 | G2 | Cheaper step after jumps (now 4.5 instead of 3.0 ms, a third of a relaxation) | direct gain for the real use | idea |
-| G3 | Start orbitals without diagonalization: Lewis orbitals + a few learned steps | needed for any claim about large systems | open |
+| G3 | Start orbitals without diagonalization: Lewis orbitals + a few learned steps | needed for any claim about large systems | **done (E49)** |
+| G4 | Train the network on cold starts (Lewis orbitals, growing supports), so that it can be used from step 1 | now it starts at step 4, before that 14 numbers; error after step 3 is 1-2.6 eV/Å | idea, first choice |
+| G5 | Start a relaxation before the start has converged (5-6 steps) | the first geometries need no accurate forces | idea |
+| G6 | Several Kekulé structures or Hückel for the pi orbitals of ribbons | one structure covers only 0.5 of the worst direction | idea |
+| G7 | Lists, supports and orbital pairs on the GPU | 80 % of the cold start | open |
 
 ## 9. Proposed order
 

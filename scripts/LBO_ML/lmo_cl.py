@@ -10,7 +10,7 @@ os.environ.setdefault('OPENBLAS_NUM_THREADS', '8')                      # with o
 import numpy as np, scipy.linalg as sl, pyopencl as cl
 import dftb_data as DD
 from dftb_data import ROOT, HA
-from sparse_step import SRC, f4
+from sparse_step import SRC, f4, group
 from sparse_onestep import OneStep
 ELEMS = ['H', 'C', 'N', 'O']; BOHR = 0.529177210903; SK_DIR = os.environ.get('SK_DIR', '/home/prokophapala/SIMULATIONS/dftbplus/slakos/mio/mio-1-1'); FIVE = np.array([1.65, -0.08, -0.77, 0.04, 0.16]); u4 = np.uint32
 
@@ -87,13 +87,17 @@ class System(DD.Snap):
 
 class LMO(OneStep):
     """xs: all geometries of the path (the neighbour pattern is their union; nothing is rebuilt on the way). Start: exact orbitals of xs[0], localized and cut to their supports."""
-    def __init__(self, ctx, q, m, xs, eps=1e-4, tol=3e-4, net=True, rcut=5.35, push=(0.3, 0.1), step=1.0, skin=0.0):
+    def __init__(self, ctx, q, m, xs, eps=1e-4, tol=3e-4, net=True, rcut=5.35, push=(0.3, 0.1), step=1.0, skin=0.0, start='exact'):
         T = self.T = tables(); z = self.z = m['z']; N = self.N = len(z); self.rcut, self.skin, self.eps, self.tol = rcut, skin, eps, tol; self.dslack = 12 if skin else 0; d0 = np.linalg.norm(xs[0][:, None] - xs[0][None], axis=2); I = self.lists(xs); rp, ci, pos, nb = I['row'], I['col'], self.pos, self.nb
         U = np.array([T['on'][k][2] for k in range(4)]); self.U = U[z]; R = lambda x: cl.Buffer(ctx, cl.mem_flags.READ_WRITE | cl.mem_flags.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(x)); Fz = lambda *s: R(np.zeros(s, f4)); self.N, self.nb, self.q = N, nb, q; on = np.array([[T['on'][k][0]] + [T['on'][k][1]] * 3 for k in z], f4); self.net = net; W = weights()
         G = dict(xyz=R(self.xyzu(xs[0])), xold=R(self.xyzu(xs[0])), species=R(z.astype(u4)), norb=R(np.where(z == 0, 1, 4).astype(u4)), onsite=R(on), **{k: R(v) for k, v in I.items() if k != 'brow'}, meta=R(T['meta']), parm=R(T['parm']), ctrl=R(T['ctrl']), roff=R((np.arange(16) * T['rec'].shape[1]).astype(np.int32)), rec=R(T['rec']), pf=Fz(2 * self.np_, 4), pfr=Fz(max(self.nr, 1), 4), per=Fz(max(self.nr, 1)), gf=Fz(N, 4), **{k: Fz(N, 4) for k in ('fn', 'fs', 'fr', 'fd', 'ft')}, Rot=Fz(3 * N, 4), pan=Fz(N, 32), pbn=Fz(N, 32), oan=Fz(N, 8), Tb=Fz(N, 8), gp10=Fz(self.npr, 10), Pm=Fz(self.npr, 2, 16), H0=Fz(nb, 16), S=Fz(nb, 16), gam=Fz(N, N), gtab=R(gamma_table(U)), **{k.replace('.', '_'): R(v) for k, v in W.items()})
         self.b, self.k, self.prof = G, {}, None; ex = open(SRC + 'methods/sparse/sparse_hs.cl').read() + open(SRC + 'methods/sparse/sparse_gamma.cl').read(); self.p = cl.Program(ctx, ex).build(); self.x = xs[0]; self.assemble_hs()
-        mat = (rp, ci, self.get('H0', (nb, 16)), self.get('S', (nb, 16))); self.sn = sn = System(m, rp, ci, mat[2], mat[3], self.gamma_host(xs[0])); C = sn.exact(); q0 = sn.q.copy(); C0 = DD.localize(sn, C); H = sn.hscc(sn.q); e = np.einsum('ij,ij->j', C0, H @ C0)
-        loss = np.add.reduceat(2 * C0**2 * np.maximum(np.diag(H)[:, None] - e, 2.0), sn.off[:-1]); keep = loss > eps
+        mat = (rp, ci, self.get('H0', (nb, 16)), self.get('S', (nb, 16))); self.sn = sn = System(m, rp, ci, mat[2], mat[3], self.gamma_host(xs[0])); self.start = start
+        if start == 'exact': C = sn.exact(); C0 = DD.localize(sn, C); H = sn.hscc(sn.q); e = np.einsum('ij,ij->j', C0, H @ C0); loss = np.add.reduceat(2 * C0**2 * np.maximum(np.diag(H)[:, None] - e, 2.0), sn.off[:-1]); keep = loss > eps
+        else:
+            nl = np.einsum('ij,ij->j', sn.lewis, sn.S @ sn.lewis)
+            if nl.min() < 0.1: raise ValueError(f"{m['name']}: Lewis orbital {nl.argmin()} is empty (norm {nl.min():.1e}), atoms {sn.home[nl.argmin()]}: wrong Lewis structure")
+            C0 = sn.lewis / np.sqrt(nl); keep = np.minimum(d0[:, sn.home[:, 0]], d0[:, sn.home[:, 1]]) < self.RSTART      # Lewis orbitals, no diagonalization; supports grow in cold_start()
         for k in (0, 1): keep[sn.home[:, k], np.arange(sn.m)] = True
         self.keep, self.Cstart = keep, C0; theta = np.load(f'{ROOT}/theta_1e-04.npy', allow_pickle=True).item(); super().__init__(ctx, q, sn, C0, keep, theta, tol, mats=mat, extra=ex, opts=('-DDFAC=1.0f', f'-DPUSH={push[0]:.3f}f', f'-DDEAD={push[1]:.4f}f', f'-DSTEP={step:.3f}f')); old = self.b; self.b = {**G, **{k: v for k, v in old.items() if k not in ('H0', 'S', 'gam', 'row', 'col')}}
         self.b.update(hist=Fz(5 * self.nx, 16), eg=Fz(self.G, 4), sh=Fz(self.G, 4), M=Fz(self.nx, 8), B=Fz(self.no, 16), Rm=Fz(self.nx, 16), Lm=Fz(self.nx, 16), nq=Fz(N), qs=Fz(N), dv=Fz(N), qh=Fz(5, N), Gp=Fz(self.nx, 16), Cref=Fz(self.nx, 16), dm=R(np.ones((self.nx, 4), f4))); self.k = {}; self.prof = None; self.bytes = sum(v.size for v in self.b.values()); self.restart(xs[0])
@@ -109,7 +113,7 @@ class LMO(OneStep):
         p4 = (rmin < 4.0) & ~one; pa, pb = np.nonzero(p4); pi = np.zeros((N, N), int); pi[pa, pb] = np.arange(len(pa)); prs = np.array([pa, pb, pos[pa, pb], pi[pb, pa]], u4).T.copy(); prow = np.concatenate([[0], np.cumsum(p4.sum(1))]).astype(u4); self.npr = len(prs); self.xl = xs[0]; self.watch = []
         for cut, have in ((self.rcut, near), (rc, rmin < rc), (4.0, p4)): i, j = np.nonzero(np.triu(~have & (r < cut + self.skin + self.REACH), 1)); self.watch.append((i, j, np.broadcast_to(cut, (N, N))[i, j]))
         return dict(row=rp, col=ci.astype(u4), brow=brow.astype(u4), hdiag=pos[np.arange(N), np.arange(N)].astype(u4), pairs=pairs, pairs_k=pairs[:, 2].copy(), rpairs=np.array([ri, rj], np.int32).T.copy(), fp=fp, fl=fl, gp=gp, gl=gl, nrow=nrow, ncol=ncol, prs=prs, prow=prow)
-    REACH = 1.0
+    REACH, RSTART = 1.0, 3.0
     def complete(self, x):
         """Do the lists contain every pair within its cutoff at x? Pairs just outside the lists are looked at only when the atoms have moved far enough."""
         d = 2 * np.sqrt(((x - self.xl)**2).sum(1).max())
@@ -204,6 +208,35 @@ class LMO2(LMO):
         elif self.skin and (self.kx is not self.kx0 or not self.complete(x)): self.rebuild(x, first=True)
         self.cfa, self.rho = self.cf, None; self.fresh = False; self.pauli, self.pre, self.good = 2, 0, True; super().restart(x); self.charges(); [cl.enqueue_copy(self.q, self.b[k], self.b['dq']) for k in ('nq', 'qs')]
     leave = 0.25                                                        # an atom leaves the support of an orbital below leave * eps
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        if self.start == 'lewis': self.cold_start()
+    COLD = dict(grow=(1, 2, 3, 5, 8), steps=10, net_from=4, res_net=1.5, push=6, shove=3, all=True)
+    def cold_start(self, look=None, **o):
+        """Orbitals of the first geometry from Lewis orbitals, no diagonalization (E49). push: pushes that make them orthogonal; the steps in `grow` start with new supports from the residual (rebuild); shove: pushes before every step (with one only, ribbons fail); before step net_from, and while the largest residual block of the last step is above res_net [eV], the 14 numbers, then the network (it was trained near the solution and overshoots on large residuals).
+        Afterwards supports are trimmed to eps, orbitals with similar supports form new groups, and these orbitals are the reference of the pull and the start of restart(). look(k): called after every step."""
+        self.q.finish(); t0, r0 = time.perf_counter(), self.tre; o = {**self.COLD, **o}; x = self.x; cp = lambda a, b: cl.enqueue_copy(self.q, self.b[a], self.b[b]); keep = self.net, self.adapt, self.leave, self.shove; self.net, self.adapt, self.shove, self.shove_all = False, 0.0, o['shove'], o['all']
+        for _ in range(o['push']): self.overlap(0); self.push()
+        self.overlap(0); self.charges(); cp('nq', 'dq'); cp('qs', 'dq'); self.good = True; self.forces()
+        for k in range(1, o['steps'] + 1):
+            on = keep[0] and k >= o['net_from'] and (self.net or np.sqrt((self.get('Res', (self.nx, 16))**2).sum(1).max()) < o['res_net']); switch = on and not self.net; self.net = on
+            if k in o['grow']: self.rebuild(x)
+            if k in o['grow'] or switch: self.new, self.it = True, 0; cp('nq', 'qs')
+            self.estep()
+            self.eval_forces()                                          # new charges for the next step; residual of the next rebuild
+            if look: look(k)
+        self.net, self.adapt, _, self.shove = keep; self.shove_all = False; self.leave = 1.0; self.rebuild(x); self.leave = keep[2]; nrm = lambda M: np.sqrt((M**2).sum((1, 2))); self.bn0 = np.zeros((2, self.N, self.N), f4); self.geometry(); self.regroup()
+        for i, k in enumerate(('S', 'H0')): self.bn0[i][self.brow_h, self.b_col] = nrm(self.get(k, (self.nb, 4, 4)))
+        self.restart(x); self.q.finish(); self.tcold, self.tlist = time.perf_counter() - t0, self.tre - r0; return self
+    def regroup(self):
+        """Groups of four orbitals with similar supports from the present orbitals; they become the start of restart()."""
+        N, G, m = self.N, self.G, len(self.orb); B = np.zeros((G, N, 4, 4), f4); B[self.kx] = self.get('C', (self.nx, 4, 4)); X = np.empty((m, N, 4), f4); X[self.idx] = B.transpose(0, 3, 1, 2).reshape(4 * G, N, 4)[self.orb]                # [orbital, atom, ao]
+        ii = np.arange(N); g = np.arange(G); po = np.zeros((G, G), int); po[self.ko] = np.arange(self.no); e = np.empty(m); e[self.idx] = np.einsum('gii->gi', self.get('A', (self.no, 4, 4))[po[g, g]]).reshape(-1)[self.orb]; h = np.einsum('aii->ai', self.get('H', (self.nb, 4, 4))[self.pos[ii, ii]])
+        keep = (2 * X**2 * np.maximum(h[None] - e[:, None, None], 2.0)).sum(2) > self.eps; home = self.sn.home; keep[np.arange(m), home[:, 0]] = keep[np.arange(m), home[:, 1]] = True
+        self.gr = group(keep.T); assert len(self.gr) == G; self.orb = np.array([4 * i + j for i, o in enumerate(self.gr) for j in range(len(o))]); self.idx = np.concatenate(self.gr); self.put('nog', np.array([len(o) for o in self.gr], u4))
+        W = np.zeros((4 * G, N, 4), f4); W[self.orb] = (X * keep[:, :, None])[self.idx]; self.kx0 = np.array([keep[o].any(0) for o in self.gr]); self.C0 = np.ascontiguousarray(W.reshape(G, 4, N, 4).transpose(0, 2, 3, 1)[self.kx0]); self.cn0 = np.sqrt((self.C0**2).sum(1)); self.kxhome = np.array([[False] * N] * G)
+        for i, o in enumerate(self.gr): self.kxhome[i, home[o].ravel()] = True
+    shove_all = False                                                    # pushes also before the later steps at a geometry (cold start)
     nre, tre, fresh = 0, 0.0, False                                      # rebuilds of lists and supports so far, time spent on them [s]; fresh: H C, S C, K belong to the present C
     WORK = dict(nx=dict(Xa=16, qb=1, hC=48, hF=48, Res=16, X=16, Rm=16, Lm=16, Gp=16, M=8, dm=4), ny=dict(SC=16, HC=16, U=16, SX=16, E=16), no={k: 16 for k in ('r', 'Zm', 'A', 'L', 'L2', 'T', 'T2', 'K', 'B')}, nb={k: 16 for k in ('H0', 'S', 'H', 'D', 'W')}, np_=dict(pf=8), nr=dict(pfr=4, per=1), npr=dict(gp10=10, Pm=32))
     def room(self, k, n):
@@ -253,7 +286,9 @@ class LMO2(LMO):
     def estep(self):
         N, net = u4(self.N), np.int32(self.net)
         if self.new and self.jump and not self.good: return self.jump_step()
-        if not self.new: self.apply('S', 'C', 'SC'); self('os_project', self.nu, N, 'up', 'xrow', 'xblk', 'posY', 'C', 'SC', 'r', np.int32(1), 'nog'); self('os_charge_blocks', self.nx, N, 'xblk', 'orow', 'oblk', 'posY', 'C', 'SC', 'r', 'qb'); self('os_charges', self.N, 'arow', 'ablk', 'qb', 'q0', 'dq'); self('os_potential', self.N, 'gam', 'nq', 'v'); self.item('ol_charge_next', self.N, 'gam', 'dq', 'nq', f4(self.cf), 'qs', 'dv', 'v'); cl.enqueue_copy(self.q, self.b['nq'], self.b['qs'])
+        if not self.new:
+            for _ in range(self.shove if self.shove_all else 0): self.overlap(0); self.push()
+            self.apply('S', 'C', 'SC'); self('os_project', self.nu, N, 'up', 'xrow', 'xblk', 'posY', 'C', 'SC', 'r', np.int32(1), 'nog'); self('os_charge_blocks', self.nx, N, 'xblk', 'orow', 'oblk', 'posY', 'C', 'SC', 'r', 'qb'); self('os_charges', self.N, 'arow', 'ablk', 'qb', 'q0', 'dq'); self('os_potential', self.N, 'gam', 'nq', 'v'); self.item('ol_charge_next', self.N, 'gam', 'dq', 'nq', f4(self.cf), 'qs', 'dv', 'v'); cl.enqueue_copy(self.q, self.b['nq'], self.b['qs'])
         else:
             for _ in range(self.shove): self.overlap(0); self.push()
         self('os_potential', self.N, 'gam', 'nq', 'v'); self('os_hamiltonian', self.nb, 'brow', 'col', 'H0', 'S', 'v', 'H'); self.pair(); self.item('ol_project2', self.nu, N, 'up', 'xrow', 'xblk', 'posY', 'C', 'HC', 'SC', 'nog', 'A', 'r')

@@ -2,15 +2,16 @@
 
 What we asked, what we expected, what we did, what came out, and what we got wrong. Newest entries last. Ideas for the future are in [`IDEAS.md`](IDEAS.md). The idea started in the chat `/home/prokophapala/git/dftbplus/doc/prokop/chats/LocalizedOrbitals_ML.md`; all files with full paths are in §8.
 
-**Where we stand (2026-12-26, after E48).**
+**Where we stand (2026-12-26, after E49).**
 
 - **Method.** Orbitals and charges are extrapolated from five geometries and turned with the atoms, then ONE learned step. No diagonalization, no inverse of the overlap, 2 merged products with H and S plus one with S. Everything runs in sparse f32 OpenCL (`LMO2` in `lmo_cl.py`); PyTorch is only needed for training.
 - **Against the shadow code** (E39, E44; smooth path, 0.02 Å per geometry): faster and more accurate at 203 atoms (3.0 ms, 0.0050 eV/Å against 4.8 ms, 0.0086) and at 788 atoms (27 ms, 0.0047 against 65 ms, 0.0163). For small molecules shadow is faster, and it can run many molecules at once, which we cannot.
 - **Stable** (E45, E46). A weak pull to the turned start orbitals and a shorter learned step on orbital tails: 7 of 7 systems stable for 1000 geometries, 26 of 26 deformations of 1 Å. New helicene paths still failed through the charges (small gap); the charge factor now lowers itself when charges oscillate (E48). All are ON by default in `LMO2`.
 - **Relaxation works** (E47): one electronic step per geometry needs as many geometries as exact electrons and finds the same minimum, tested up to 104 atoms and moves of 1.3 Å. Lists and supports follow the atoms (E48): 203 atoms converged after moves of 4.8 Å, 788 atoms in 39 geometries (1 s).
+- **Starts from scratch** (E49): Lewis orbitals and 10 steps instead of a diagonalization, tested up to 812 atoms; relaxations from there need as many geometries.
 - **Network in use:** `roll_800_J0_c0.2.pt`. Retraining along paths gave no better accuracy (E45).
-- **Not solved:** the start still needs a diagonalization. One step after a jump of 0.1 Å leaves 0.04-0.07 eV/Å. Not yet in the Rust engine.
-- **Next:** start orbitals without diagonalization; a cheaper jump step; an analytic preconditioner as a fair test of what the network is worth. Later: one network for many LCAO methods, [`Transferable_LCAO_Design.md`](Transferable_LCAO_Design.md).
+- **Not solved:** lists and supports are built on the CPU, 80 % of the time of a cold start. One step after a jump of 0.1 Å leaves 0.04-0.07 eV/Å. Not yet in the Rust engine.
+- **Next:** train the network also on cold starts; lists and supports on the GPU; a cheaper jump step; an analytic preconditioner as a fair test of what the network is worth. Later: one network for many LCAO methods, [`Transferable_LCAO_Design.md`](Transferable_LCAO_Design.md).
 
 Rules for new entries: add, do not rewrite. If a result is overturned, mark the old entry and link the new one. Give script, configuration and number of seeds.
 
@@ -94,6 +95,7 @@ Test set since E11: 40 cases = 10 molecules and 4 larger systems, each with nois
 | E46 | Can the step be bounded at the ends of the supports, and what helps after jumps? | yes: shorter step on tails (fourth review), 26 of 26 deformations of 1 Å survive; predicted charges after jumps, as good as exact ones | constants of the review unchanged |
 | E47 | Does a real relaxation work with one electronic step? | yes: as many geometries as exact electrons, same minimum, atoms moved up to 1.3 Å | lists and supports not rebuilt yet (done in E48) |
 | E48 | Can lists and supports follow the atoms? | yes: 203 atoms converge in 536 geometries (moves of 4.8 Å), 788 atoms in 39 | found and cured a charge instability at small gaps |
+| E49 | Can we start without diagonalization? | yes: Lewis orbitals + 10 steps, 158 of 158 valid molecules, 812 atoms in 1.3 s (diagonalization 24-28 s) | the network was not trained for this |
 
 ## 3. Entries
 
@@ -812,6 +814,35 @@ Mean force error [eV/Å] of 9 geometries, eps 1e-5, 0.02 Å per geometry, ONE el
 - **Time.** Base pairs 203: 3.0 ms per smooth geometry, 4.5 ms per jump; a third of the first 150 geometries are jumps, 3.9 ms on average. Shadow 4.5 ms on the first 40 geometries of the path, error 0.187, 0.032, 0.029 against ours 0.0071, 0.0024, 0.0023. Ribbon 788: 25.7 ms, about 1 s for the relaxation without the start.
 - **Limits.** No comparison with exact electrons for the two large relaxations except the final force. Start orbitals still from a diagonalization, not timed. 1 start each. Rebuild is not yet on the GPU. The rule for the charge factor reads charges back to the host.
 
+### E49. Start from scratch: Lewis orbitals, no diagonalization
+- **Question.** So far every run started from exact orbitals of a full diagonalization. Can the method start from a cheap guess?
+- **Guess.** Lewis orbitals (bond, pi bond, lone pair; each on 1-2 atoms), only normalized. They overlap strongly (eigenvalues 0.9-4.8), but every occupied direction is covered to 0.78-0.98 in molecules and 0.5 in ribbons (one Kekulé structure).
+- **Method** (`LMO2(start='lewis')`, `cold_start`). 6 pushes make the orbitals orthogonal. Then 10 steps at the fixed geometry; before steps 1, 2, 3, 5, 8 the supports grow from the residual (rebuild of E48); 3 pushes before every step; steps 1-3 with the 14 numbers, then the network, once the largest residual block is below 1.5 eV. At the end supports are cut to eps and orbitals are regrouped.
+- **Force error after every step** [eV/Å], start geometry of `relax_cl.py`, seed 1, eps 1e-5 (`start_test.py`):
+
+| System | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| base pairs 203, 14 numbers | 2.94 | 2.35 | 1.40 | 0.67 | 0.30 | 0.059 | 0.023 | 0.011 | 0.007 | 0.003 |
+| base pairs 203, network | 2.94 | 2.35 | 1.40 | 0.27 | 0.075 | 0.016 | 0.006 | 0.002 | 0.001 | 0.000 |
+| base pairs 812, 14 numbers | 3.24 | 2.91 | 2.22 | 2.62 | 1.19 | 0.46 | 0.12 | 0.062 | 0.031 | 0.012 |
+| base pairs 812, network | 3.24 | 2.91 | 2.22 | 0.64 | 0.20 | 0.053 | 0.018 | 0.004 | 0.001 | 0.000 |
+| ribbon 788, 14 numbers | 5.36 | 3.87 | 2.64 | 1.24 | 0.87 | 0.48 | 0.22 | 0.17 | 0.13 | 0.045 |
+| ribbon 788, network | 5.39 | 3.90 | 2.66 | 1.12 | 0.52 | 0.12 | 0.056 | 0.034 | 0.023 | 0.014 |
+- **Time.** Our self-consistent diagonalization runs on the CPU (LAPACK, 8 threads, f64, tolerance 1e-7 e), so this is not a comparison with the best diagonalization:
+
+| | 203 | 406 | 788 (ribbon) | 812 |
+|---|---|---|---|---|
+| diagonalization until self-consistent [s] | 1.8-2.0 | 5.5 | 28 | 24-28 |
+| cold start, 10 steps [s] | 0.15-0.24 | 0.51 | 1.3-1.5 | 1.2-1.3 |
+| of it lists and supports on the host (numpy) | 0.13 | 0.37 | 1.05 | 1.0 |
+| everything, with construction of the object | 0.39 | 0.82 | 2.1 | 2.0 |
+
+- **All 159 molecules of the training file**, deformed by 0.3 and 0.6 Å: 158 converge, median error 0.0002-0.0003, largest 0.0029 at 0.3 Å; at 0.6 Å one above 0.01 (c1nnco1, 0.071: its Lewis structure misses one occupied direction, coverage 0.01). CO2 has an EMPTY Lewis orbital in our file; this now stops with an error. The network knows these molecules, but only from starts near the solution.
+- **Relaxation from the Lewis start** (`START=lewis relax_cl.py`), geometries against the start from exact orbitals: guanine-cytosine 33, 44 (33, 44); helicene 29, 45 (29, 45); alkane 100, 34 (107, 34); cyanine 19, 28 (24, 25); dye 84, 102 (88, 100); peptide 115, 116 (115, 116); **ribbon 788: 39 (39), 1.5 s start + about 0.8 s relaxation**. All true final forces at or below the limit. Base pairs 203: 269 (536) geometries, but it stopped 0.7 eV higher: on this flat surface the force limit is met at several places, an earlier version of the start needed 561 and ended 0.03 eV from the run with exact start.
+- **Failures on the way.** (1) Charges computed before the first pushes: garbage, everything explodes. (2) Charges not updated while supports grow: the error stays at 0.5-1.3. (3) One push per step: ribbons lose orthogonality and explode; three cure it. (4) Network from step 3 with one push: base pairs and ribbons fail. (5) Charges from before the last step when the network takes over: harmless up to 406 atoms, 812 fail.
+- **What the network is worth here.** It reaches 0.01 typically one to four steps earlier than the 14 numbers; both converge. It has never seen such starts in training.
+- **Limits.** Lewis orbitals need a bond structure (from OpenBabel or our own rules): neutral closed-shell molecules only. The construction in Python still uses dense matrices, so the scaling is not yet linear.
+
 ### Correction: relation to the earlier shadow method
 - The [report of 2026-12-23](../../reports/2026-12-23_shadow_md_carried_orbitals_gpu.md) already had ONE correction per geometry without SCC, and already used a bond-flow charge kernel `(1 + b L γ)⁻¹`. The bond model of E24 is therefore not new in this project.
 - It also measured the charge strength in silicon: 3.3, 5.1, 6.3 for 71, 279, 849 atoms. Our scalar α = 0.341 is stable only up to 2.9. **For large 3D systems use a smaller α (< 1/g) or the bond model.** Carbon molecules of up to 203 atoms stay below 2.9.
@@ -922,6 +953,7 @@ Run from `scripts/LBO_ML`. Data and models go to `debug/omm_local/npy/` (not com
 | E46 | `net_test.py test_dye 1e-5 away 0.02 400 roll_800_J0_c0.2.pt@p0.01 roll_800_J0_c0.2.pt@p0.01t0.35j` (`SEED`, `DIR`), kinds `jumps` (`JUMP=0.05`), `rough`; `two_products.py GC_stack7 smooth 0.02 6 1e-5 "E42;two,shove;E46"` |
 | E47 | `relax_cl.py test_dye 0.03 200 1 exact`, `STEP=0.02 relax_cl.py GC_stack7 0.03 40 1 replay` |
 | E48 | `AMPL=1.0 NREF=8 rebuild_test.py helicene 2 0.4` (`ADAPT=0` shows the failure, `CF=0.35` a constant), `ONLY=E48 relax_cl.py GC_stack7 0.03 700 1`, `ONLY=E48 relax_cl.py ribbon6_800 0.05 150 1`, `net_test.py ... @p0.01t0.35c0.6a0.1u0.6j` |
+| E49 | `start_test.py GC_stack28 1 10`, `START=lewis ONLY=E48 relax_cl.py ribbon6_800 0.05 150 1` |
 | E44 | `two_products.py GC_stack7 smooth 0.02 6 1e-5 "E42;two,shove"`, `long_test.py GC_stack7 1e-5`, `density_order.py` |
 | E43 | `kernel_sequence.py` (time of every launch at 29 and 203 atoms) |
 | E42 | `pauli_test.py test_dye rough 0.1`, `pauli_vs_shadow.py GC_stack7 smooth 0.02 6 1e-4 1e-5` |

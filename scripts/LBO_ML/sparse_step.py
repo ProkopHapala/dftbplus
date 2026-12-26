@@ -39,7 +39,7 @@ class Sparse:
         adj = np.zeros((N, N), f4); adj[brow, ci] = 1; ky = (kx.astype(f4) @ adj) > 0; ko = (kx.astype(f4) @ ky.T.astype(f4)) > 0; assert (ko == ko.T).all()
         if pair_tol > 0:                                            # drop orbital pairs with |overlap| < tol and |energy coupling| < 10 eV * tol; then Y shrinks to where a kept partner has coefficients
             C = C0 * keep[sn.at]; o = np.zeros((sn.m, Gn), f4); o[np.concatenate(gr), np.repeat(np.arange(Gn), [len(g_) for g_ in gr])] = 1
-            v = np.maximum(np.abs(C.T @ (sn.S @ C)), np.abs(C.T @ (sn.hscc(sn.q) @ C)) / 10).astype(f4) > pair_tol
+            if not extra: v = np.maximum(np.abs(C.T @ (sn.S @ C)), np.abs(C.T @ (sn.hscc(sn.q) @ C)) / 10).astype(f4) > pair_tol
             if extra:                                               # geometry will change: bound by the norms of the atom blocks, since overlaps that vanish by symmetry (sigma-pi in a flat molecule) appear once it is distorted
                 bn = lambda M: np.sqrt(np.add.reduceat(np.add.reduceat(M**2, sn.off[:-1], 0), sn.off[:-1], 1)); c = np.sqrt(np.add.reduceat(C**2, sn.off[:-1], 0)); v = np.maximum(c.T @ (bn(sn.S) @ c), c.T @ (bn(sn.hscc(sn.q)) @ c) / 10) > pair_tol
             ko &= (o.T @ (v @ o)) > 0; ko |= np.eye(Gn, dtype=bool); ky &= (ko.astype(f4) @ kx.astype(f4)) > 0
