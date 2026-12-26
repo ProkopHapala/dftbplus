@@ -24,6 +24,7 @@ pub mod gpu_sparse;
 pub mod harness;
 pub mod omm;
 pub mod omm_local;
+pub mod lmo_topology;
 pub mod resolvent;
 pub mod response;
 pub mod scc;

@@ -211,21 +211,26 @@ class LMO2(LMO):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         if self.start == 'lewis': self.cold_start()
-    COLD = dict(grow=(1, 2, 3, 5, 8), steps=10, net_from=4, res_net=1.5, push=6, shove=3, all=True)
+    COLD = dict(grow=(1, 2, 3, 5, 8), steps=10, net_from=4, res_net=1.5, push=6, shove=3, all=True)                 # with the network trained near the solution (E49)
+    COLD_NET = dict(COLD, net_from=1, res_net=np.inf, least=5, stop=0.02)                                             # with weights trained on cold starts (E50, train_cold.py)
+    cold_net = os.environ.get('LMO_COLD')                                # file of these weights; None: E49
+    def load_net(self, fn=None): [cl.enqueue_copy(self.q, self.b[k.replace('.', '_')], np.ascontiguousarray(v)) for k, v in weights(fn).items()]
     def cold_start(self, look=None, **o):
         """Orbitals of the first geometry from Lewis orbitals, no diagonalization (E49). push: pushes that make them orthogonal; the steps in `grow` start with new supports from the residual (rebuild); shove: pushes before every step (with one only, ribbons fail); before step net_from, and while the largest residual block of the last step is above res_net [eV], the 14 numbers, then the network (it was trained near the solution and overshoots on large residuals).
         Afterwards supports are trimmed to eps, orbitals with similar supports form new groups, and these orbitals are the reference of the pull and the start of restart(). look(k): called after every step."""
-        self.q.finish(); t0, r0 = time.perf_counter(), self.tre; o = {**self.COLD, **o}; x = self.x; cp = lambda a, b: cl.enqueue_copy(self.q, self.b[a], self.b[b]); keep = self.net, self.adapt, self.leave, self.shove; self.net, self.adapt, self.shove, self.shove_all = False, 0.0, o['shove'], o['all']
+        self.q.finish(); t0, r0 = time.perf_counter(), self.tre; o = {**(self.COLD_NET if self.cold_net else self.COLD), **o}; self.load_net(self.cold_net) if self.cold_net else None; self.res = []; x = self.x; cp = lambda a, b: cl.enqueue_copy(self.q, self.b[a], self.b[b]); keep = self.net, self.adapt, self.leave, self.shove; self.net, self.adapt, self.shove, self.shove_all = False, 0.0, o['shove'], o['all']
         for _ in range(o['push']): self.overlap(0); self.push()
         self.overlap(0); self.charges(); cp('nq', 'dq'); cp('qs', 'dq'); self.good = True; self.forces()
         for k in range(1, o['steps'] + 1):
-            on = keep[0] and k >= o['net_from'] and (self.net or np.sqrt((self.get('Res', (self.nx, 16))**2).sum(1).max()) < o['res_net']); switch = on and not self.net; self.net = on
+            self.ncold = k; on = keep[0] and k >= o['net_from'] and (self.net or np.sqrt((self.get('Res', (self.nx, 16))**2).sum(1).max()) < o['res_net']); switch = on and not self.net; self.net = on
             if k in o['grow']: self.rebuild(x)
             if k in o['grow'] or switch: self.new, self.it = True, 0; cp('nq', 'qs')
             self.estep()
             self.eval_forces()                                          # new charges for the next step; residual of the next rebuild
             if look: look(k)
-        self.net, self.adapt, _, self.shove = keep; self.shove_all = False; self.leave = 1.0; self.rebuild(x); self.leave = keep[2]; nrm = lambda M: np.sqrt((M**2).sum((1, 2))); self.bn0 = np.zeros((2, self.N, self.N), f4); self.geometry(); self.regroup()
+            if self.cold_net: self.res.append(float(np.sqrt((self.get('Res', (self.nx, 16))**2).sum(1).max())))      # largest block of the residual before this step [eV]
+            if self.cold_net and k >= o['least'] and self.res[-1] < o['stop']: break
+        self.load_net() if self.cold_net else None; self.net, self.adapt, _, self.shove = keep; self.shove_all = False; self.leave = 1.0; self.rebuild(x); self.leave = keep[2]; nrm = lambda M: np.sqrt((M**2).sum((1, 2))); self.bn0 = np.zeros((2, self.N, self.N), f4); self.geometry(); self.regroup()
         for i, k in enumerate(('S', 'H0')): self.bn0[i][self.brow_h, self.b_col] = nrm(self.get(k, (self.nb, 4, 4)))
         self.restart(x); self.q.finish(); self.tcold, self.tlist = time.perf_counter() - t0, self.tre - r0; return self
     def regroup(self):
@@ -293,7 +298,7 @@ class LMO2(LMO):
             for _ in range(self.shove): self.overlap(0); self.push()
         self('os_potential', self.N, 'gam', 'nq', 'v'); self('os_hamiltonian', self.nb, 'brow', 'col', 'H0', 'S', 'v', 'H'); self.pair(); self.item('ol_project2', self.nu, N, 'up', 'xrow', 'xblk', 'posY', 'C', 'HC', 'SC', 'nog', 'A', 'r')
         self.mul('r', 'A', 'A', 'L'); self.lin(2, 'L', -1, 'A', 'K', 1); self('os_residual', self.nx, N, 'xblk', 'orow', 'oblk', 'posY', 'HC', 'SC', 'r', 'K', 'Res')
-        if self.net and self.new: self.prepare('nq')
+        if self.net and (self.new or self.shove_all): self.prepare('nq')
         self.new = False; self.update(net)
     def forces(self):
         N = u4(self.N); self.pair(); self('os_project', self.nu, N, 'up', 'xrow', 'xblk', 'posY', 'C', 'SC', 'r', np.int32(1), 'nog'); Z = 'r'; self.fresh = True

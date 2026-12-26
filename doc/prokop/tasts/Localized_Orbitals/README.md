@@ -11,6 +11,7 @@ Goal: relax the geometry of gapped molecules by minimizing the DFTB energy direc
 - **[`Plan_Kernels_and_Direct_C.md`](Plan_Kernels_and_Direct_C.md): current work plan** (fewer and fuller kernels; network returns orthogonal orbitals).
 - **[`Transferable_LCAO_Design.md`](Transferable_LCAO_Design.md): future direction**, one learned kernel for many LCAO methods (DFTB sets, xTB, DFT).
 - [`Solver_Design.md`](Solver_Design.md): equations, data layout, every existing kernel and function we reuse, and what is missing.
+- [`Rust_Engine_Design.md`](Rust_Engine_Design.md): plan and status of the Rust engine for the one-step method.
 - [`Stage2_ML_Results.md`](Stage2_ML_Results.md): soft modes, turning the orbitals, first PyTorch training.
 - [`Playground_Inventory.md`](Playground_Inventory.md): what we can use from NumericalMathPlayground.
 - [`ML_Design.md`](ML_Design.md): the PyTorch part; §7 is the current architecture.

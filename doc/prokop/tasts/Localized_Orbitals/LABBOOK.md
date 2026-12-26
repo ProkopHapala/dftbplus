@@ -843,6 +843,33 @@ Mean force error [eV/Å] of 9 geometries, eps 1e-5, 0.02 Å per geometry, ONE el
 - **What the network is worth here.** It reaches 0.01 typically one to four steps earlier than the 14 numbers; both converge. It has never seen such starts in training.
 - **Limits.** Lewis orbitals need a bond structure (from OpenBabel or our own rules): neutral closed-shell molecules only. The construction in Python still uses dense matrices, so the scaling is not yet linear.
 
+### E50. Network trained on cold starts; first part of the Rust port
+
+Question: can a network of the same size, with the same inputs and outputs, work from the first step of a cold start? The network of E49 was trained near the solution and is only usable from about step 4.
+
+Training: `train_cold.py`, the flow of the cold start (pushes, growing supports, charges, mixing) in PyTorch, 175 molecules deformed by up to 0.5 Å, loss = density and charge error after every step, gradients through 3 steps, 3 minutes. Samples that get worse go on from a step with the 14 numbers. The PyTorch flow follows OpenCL (`train_cold.py check`), but not digit by digit: force errors differ by up to a factor 2 in steps 4 - 8.
+
+Force error [eV/Å], start displaced by 0.3 Å, OpenCL. E49 network from step 4 / cold-start weights from step 1:
+
+| System | after 3 steps | after 5 steps | after 6 steps |
+|---|---|---|---|
+| test_dye | 1.115 / 0.056 | 0.058 / 0.004 | 0.009 / 0.002 |
+| helicene | 1.031 / 0.066 | 0.042 / 0.011 | 0.008 / 0.006 |
+| GC_stack7 (203 atoms) | 1.394 / 0.070 | 0.074 / 0.004 | 0.017 / 0.002 |
+| GC_stack28 (812) | 2.214 / 0.134 | 0.198 / 0.007 | 0.065 / 0.002 |
+| ribbon6_800 (788) | 2.614 / 0.675 | 0.494 / 0.105 | 0.121 / 0.056 |
+| ribbon8_N | 2.378 / 0.595 | 0.484 / 0.176 | 0.207 / 0.134 |
+
+- All molecules of `molecules.npz` (most of them are training molecules), 6 steps: 0.3 Å median 0.0005, 90 % below 0.0018, largest 0.050; c1nnco1 fails (known wrong Lewis structure; it converged in E49). 0.6 Å: median 0.001, 90 % below 0.0053, two above 0.05 (c1nnco1 0.31, c1ccc2cccc2cc1 0.098). CO2 is excluded as before.
+- One network for cold starts AND paths (40 % of the batches are paths) is worse at cold starts: used from step 1 it fails for 5 of 24 samples of unseen molecules, the specialist for none. On paths it is about as good as the present network. Therefore two sets of weights with the same kernels: cold start, then the present network.
+- Stop: at least 5 steps, then when the largest residual block is below 0.02 eV. Gives 6 steps for the stacks and 7 for the 788-atom ribbon.
+- Time of the complete cold start, 10 steps (E49) / with stop: 0.22 / 0.18 s (203 atoms), 1.41 / 1.07 s (788), 1.17 / 1.04 s (812). The gain is small because 55 - 72 % is spent on lists and supports in numpy.
+- Use: `LMO_COLD=cold_only.pt`; without it the flow of E49. Weights in `debug/omm_local/npy/`, not in git.
+
+Rust: `Rust_Engine_Design.md` (plan) and `lmo_topology.rs` (lists, supports, index arrays; no tables atom x atom in the host work). All 28 index arrays are identical to numpy for test_dye, helicene, GC_stack7, ribbon6_187, ribbon6_800. Time at 788 atoms: lists 2.3 - 2.6 ms, supports 7 - 13 ms with 4 - 8 threads; numpy 121 ms for the same rebuild (this includes its uploads). Not ported yet: weights, buffers, kernels, cold start, geometries.
+
+Commands: `train_cold.py 3.2 only mix=0 P=60`; `train_cold.py check test_dye`; `export_lmo.py <molecule>`, then in `rust_dftb`: `LMO_EXPORT=<dir>[,<dir>] cargo test --release --lib lmo_topology -- --include-ignored --nocapture`.
+
 ### Correction: relation to the earlier shadow method
 - The [report of 2026-12-23](../../reports/2026-12-23_shadow_md_carried_orbitals_gpu.md) already had ONE correction per geometry without SCC, and already used a bond-flow charge kernel `(1 + b L γ)⁻¹`. The bond model of E24 is therefore not new in this project.
 - It also measured the charge strength in silicon: 3.3, 5.1, 6.3 for 71, 279, 849 atoms. Our scalar α = 0.341 is stable only up to 2.9. **For large 3D systems use a smaller α (< 1/g) or the bond model.** Carbon molecules of up to 203 atoms stay below 2.9.
