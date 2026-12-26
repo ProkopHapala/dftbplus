@@ -286,6 +286,24 @@ Verbatim: `doc/prokop/chats/LocalizedOrbitals_ML_SecondOpinion_Astra_3.md`. Its 
 - **T11. A better geometry optimizer.** *Tested (E36): L-BFGS needs 20–55 % fewer geometries and works with the network, not with the 14 numbers. The accuracy of five frames saved nothing here.* Five frames saved no FIRE step (89 = 89, 126 = 126), so FIRE itself limits the count, not the electrons. A quasi-Newton or preconditioned optimizer needs fewer geometries but accurate forces. This is where the accuracy could pay.
 - **T12. Other weights.** *Partly (E36): the history is dropped when it predicts the positions badly.* The five weights were fitted for MD at 0.5 fs. FIRE changes its time step and stops suddenly; the history should perhaps be dropped after a reset.
 
+## 8b. Fourth review (Astra, 2026-12-26)
+
+Verbatim: [`Review_4_Astra.md`](Review_4_Astra.md). Formulas checked by us: energy shift of the residual 2c SC R², electron deficit 2 Tr R², stability limit -0.93.
+
+| No. | Idea | Our opinion | Status |
+|---|---|---|---|
+| F1 | Shorter learned step on orbital tails | best idea, explains E45 | **confirmed, default (E46)** |
+| F2 | Average the history after jumps | artefact of our rough path | not adopted |
+| F3 | Learn the charge change after jumps | the 14 numbers of E42 already reach the limit of exact charges | **not needed (E46)** |
+| F4 | Learn the ORBITAL change from the unpredicted strain | this is what is left after F3; new input and output, approval first | idea |
+| F5 | Projected pull: only the part of the start orbitals inside the occupied space | not needed so far; useful if the pull costs accuracy (ribbon 788) | idea |
+| F6 | Predict the push after the move, saves one S C | risky: without the push runs fail | idea |
+| F7 | Outer shell corrected only every 2nd-4th geometry | good for eps 1e-5; may excite alternating modes | idea |
+| F8 | One kernel for C (1 + R) and C K | safe, belongs to A2 of the plan | open |
+| F9 | Centre H and A before the approximations | small on smooth paths; needed for the transferable network | open |
+| F10 | Analytic block preconditioner instead of the network | the fair test of what ML is worth | open |
+| F11 | Causal comparison with shadow: lists, supports, start included | right; first part in E47 | partly |
+
 ## 9. Proposed order
 
 Done: network and complete method in OpenCL (E37), error against geometry step (E38). **Current work plan: [`Plan_Kernels_and_Direct_C.md`](Plan_Kernels_and_Direct_C.md).** Rule from the user: benchmark forces against the geometry step, not optimizers.

@@ -105,6 +105,9 @@ __kernel void ol_couple(const uint cnt, __global const uint2* oblk, __global con
 #ifndef DREV
 #define DREV 0.4f     // reversed part of the previous step that counts as overshoot
 #endif
+#ifndef TAIL0
+#define TAIL0 1e-4f   // weight of an orbital on an atom below which it counts as a tail (E46)
+#endif
 #ifndef STEP
 #define STEP 1.0f     // length of the learned step (E45)
 #endif
@@ -160,15 +163,18 @@ __kernel void ol_charge_start(const uint cnt, const uint slot, const int five, _
     ITEM(cnt); const float w[5] = {1.65f, -0.08f, -0.77f, 0.04f, 0.16f}; hist[(size_t)slot * cnt + t] = qs[t]; float s = 0.0f; for (uint j = 0; j < 5; ++j) s += (five ? w[j] : (j == 0 ? 1.0f : 0.0f)) * hist[(size_t)((slot + 5 - j) % 5) * cnt + t]; nq[t] = s;
 }
 // qs = n + f (q - n), dv = gamma (q - n), v += dv
+// Charges of the Hamiltonian after a charge prediction: n = dq + f dq1 (E46, geometries that the history does not predict)
+__kernel void ol_charge_sum(const uint cnt, __global const float* dq, __global const float* dq1, const float f, __global float* nq) { ITEM(cnt); nq[t] = dq[t] + f * dq1[t]; }
 __kernel void ol_charge_next(const uint cnt, __global const float* gam, __global const float* dq, __global const float* nq, const float f, __global float* qs, __global float* dv, __global float* v) {
     ITEM(cnt); __global const float* g = gam + (size_t)t * cnt; float s = 0.0f; for (uint b = 0; b < cnt; ++b) s += g[b] * (dq[b] - nq[b]); dv[t] = s; v[t] += s; qs[t] = nq[t] + f * (dq[t] - nq[t]);
 }
 // F = C + L - M Rm - sum_b (P0 + P1 (e + 8) / 8)_ab Rm_b; stored with C in the ring of os_mix
-__kernel void ol_apply(const uint cnt, const uint N, __global const uint2* xblk, __global const uint* prow, __global const uint4* prs, __global const uint* posX, __global const float4* e, __global const float8* M, __global const float* P, __global const float* Rm, __global const float* L, __global const float* C, const int net, const uint slot, __global float* hC, __global float* hF, const int damp, __global float* Gp, __global float4* dm) {
+__kernel void ol_apply(const uint cnt, const uint N, __global const uint2* xblk, __global const uint* prow, __global const uint4* prs, __global const uint* posX, __global const float4* e, __global const float8* M, __global const float* P, __global const float* Rm, __global const float* L, __global const float* C, const int net, const uint slot, __global float* hC, __global float* hF, const int damp, __global float* Gp, __global float4* dm, const float tail) {
     ITEM(cnt); const uint2 ga = xblk[t]; LOADB(r, Rm, t); LOADB(l, L, t); LOADB(c, C, t); const float4 ms = M[t].lo, mp = M[t].hi; float4 g0 = ms * r0, g1 = mp * r1, g2 = mp * r2, g3 = mp * r3;
     if (net) { const float4 x = (e[ga.x] + 8.0f) / 8.0f; for (uint k = prow[ga.y]; k < prow[ga.y + 1]; ++k) { const uint p = posX[(size_t)ga.x * N + prs[k].y]; if (p == NONE) continue; LOADB(s, Rm, p); LOADB(a, P, 2 * k); LOADB(b, P, 2 * k + 1); ADDMUL(g, a, s); s0 *= x; s1 *= x; s2 *= x; s3 *= x; ADDMUL(g, b, s); } }
     if (damp) {                                                         // step of an orbital on an atom that reverses the previous one without shrinking = overshoot (E45): shorten it there, recover slowly
         LOADB(p, Gp, t); const float4 pp = p0 * p0 + p1 * p1 + p2 * p2 + p3 * p3, gp = g0 * p0 + g1 * p1 + g2 * p2 + g3 * p3; const float4 d = select(fmin(dm[t] * 1.03f, 1.0f), fmax(dm[t] * 0.7f, 0.3f), isless(gp, -DREV * pp - 1e-12f));
         dm[t] = d; g0 *= d; g1 *= d; g2 *= d; g3 *= d; STOREB(g, Gp, t); }
+    if (tail > 0.0f) { const float4 d = 1.0f - tail * TAIL0 / (TAIL0 + c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3); g0 *= d; g1 *= d; g2 *= d; g3 *= d; }      // shorter learned step where the orbital is weak: it overshoots there (E46, fourth review); the push keeps its full strength
     const size_t o = t + (size_t)slot * cnt; STOREB(c, hC, o); c0 += l0 - STEP * g0; c1 += l1 - STEP * g1; c2 += l2 - STEP * g2; c3 += l3 - STEP * g3; STOREB(c, hF, o);
 }

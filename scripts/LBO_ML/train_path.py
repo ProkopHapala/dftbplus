@@ -147,7 +147,7 @@ def train(name, minutes, c):
 def check(name, n=20):
     """Same path, same start: PyTorch f32 against OpenCL f32."""
     from lmo_cl import LMO2, context, molecule, rms; from step_size import path
-    ctx, q = context(); m = molecule(name); xs = path(m['x'], 'smooth', .02, n); s = LMO2(ctx, q, m, xs, push=(1.0, 0.0)); s.shove = 1; s.restart(xs[0]); N = s.N; T = lambda v: torch.tensor(v, dtype=f4, device=dev); sk = D.SKTables(dev, f4); z = torch.tensor(m['z'], device=dev)[None]; g = np.empty(s.sn.m, int); [g.__setitem__(np.array(o), i) for i, o in enumerate(s.gr)]
+    ctx, q = context(); m = molecule(name); xs = path(m['x'], 'smooth', .02, n); s = LMO2(ctx, q, m, xs, push=(1.0, 0.0)); s.pull, s.tail, s.jump = 0.0, 0.0, False; s.shove = 1; s.restart(xs[0]); N = s.N; T = lambda v: torch.tensor(v, dtype=f4, device=dev); sk = D.SKTables(dev, f4); z = torch.tensor(m['z'], device=dev)[None]; g = np.empty(s.sn.m, int); [g.__setitem__(np.array(o), i) for i, o in enumerate(s.gr)]
     mask = T(np.repeat(s.kx[g].T, 4, axis=0) * s.sn.phys[:, None] * 1.0)[None]; X = [T(x)[None] for x in xs]; b = D.Batch(sk, z, X[0]); w = State(X[0], T(s.full())[None] * mask, T(s.get('qs', N))[None]); occ = torch.ones(1, s.sn.m, device=dev); _, net = load(START, CFG); net.base = L.Fitted14(S.TH, dev, f4); net = net.float(); r0 = b.r
     for k in range(1, n):
         s.move(xs[k]); used = s.good; s.estep(); s.eval_forces(); b = D.Batch(sk, z, X[k])

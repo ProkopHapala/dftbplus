@@ -5,6 +5,7 @@ Status (2026-12-25): **Stage 0 measured**, see [`Stage0_Results.md`](Stage0_Resu
 Goal: relax the geometry of gapped molecules by minimizing the DFTB energy directly over occupied localized orbitals. No diagonalization and no separate SCC loop. A machine-learned step comes later.
 
 - **[`LABBOOK.md`](LABBOOK.md): every experiment, hypothesis, result and withdrawn conclusion. Start here.**
+- **[`Review_Brief_4.md`](Review_Brief_4.md): short summary for an outside reviewer (E35–E45), with questions and a reading list.**
 - **[`IDEAS.md`](IDEAS.md): ranked ideas for a better first step and a faster code.**
 - This file: the decision, the stages, and what must hold before each next stage.
 - **[`Plan_Kernels_and_Direct_C.md`](Plan_Kernels_and_Direct_C.md): current work plan** (fewer and fuller kernels; network returns orthogonal orbitals).

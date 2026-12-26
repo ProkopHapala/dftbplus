@@ -12,7 +12,7 @@ dev, f8 = 'cuda', torch.float64
 
 
 def setup(name, eps, xs):
-    ctx, q = context(); m = molecule(name); s = LMO2(ctx, q, m, xs, eps=eps, push=(1.0, 0.0)); s.restart(xs[0]); T = lambda v: torch.tensor(v, dtype=f8, device=dev); g = np.empty(s.sn.m, int); [g.__setitem__(np.array(o), i) for i, o in enumerate(s.gr)]; mask = T(np.repeat(s.kx[g].T, 4, axis=0) * s.sn.phys[:, None] * 1.0)[None]
+    ctx, q = context(); m = molecule(name); s = LMO2(ctx, q, m, xs, eps=eps, push=(1.0, 0.0)); s.pull, s.tail, s.jump = 0.0, 0.0, False; s.restart(xs[0]); T = lambda v: torch.tensor(v, dtype=f8, device=dev); g = np.empty(s.sn.m, int); [g.__setitem__(np.array(o), i) for i, o in enumerate(s.gr)]; mask = T(np.repeat(s.kx[g].T, 4, axis=0) * s.sn.phys[:, None] * 1.0)[None]
     return T(s.full())[None] * mask, T(s.get('qs', s.N))[None], mask, torch.tensor(m['z'], device=dev)[None], torch.ones(1, s.sn.m, device=dev, dtype=f8), T
 
 

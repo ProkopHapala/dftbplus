@@ -86,9 +86,10 @@ class System(DD.Snap):
 
 class LMO(OneStep):
     """xs: all geometries of the path (the neighbour pattern is their union; nothing is rebuilt on the way). Start: exact orbitals of xs[0], localized and cut to their supports."""
-    def __init__(self, ctx, q, m, xs, eps=1e-4, tol=3e-4, net=True, rcut=6.6, push=(0.3, 0.1), step=1.0):
+    def __init__(self, ctx, q, m, xs, eps=1e-4, tol=3e-4, net=True, rcut=6.6, push=(0.3, 0.1), step=1.0, skin=0.0):
         T = tables(); z = m['z']; N = len(z); near = np.zeros((N, N), bool); rmin = np.full((N, N), 99.)
         for x in xs: d = np.linalg.norm(x[:, None] - x[None], axis=2); rmin = np.minimum(rmin, d)
+        rmin = rmin - skin * (1 - np.eye(N)); self.skin = skin                     # skin [Å]: lists stay complete while no two atoms have come closer by more than this (a path that is not known in advance)
         near = rmin < rcut; brow, ci = np.nonzero(near); rp = np.concatenate([[0], np.cumsum(near.sum(1))]).astype(u4); pos = np.full((N, N), -1); pos[brow, ci] = np.arange(len(ci)); nb = len(ci); iu = np.nonzero(brow < ci)[0]; pairs = np.array([brow[iu], ci[iu], iu, pos[ci[iu], brow[iu]]], np.int32).T.copy(); self.np_ = len(pairs)
         rc = np.array([[T['rec'][4 * a + b][1] for b in range(4)] for a in range(4)]) * BOHR; ri, rj = np.nonzero(np.triu(rmin < rc[z][:, z], 1)); self.nr = len(ri)
         def adj(i, j): n = len(i); a = np.concatenate([i, j]); o = np.argsort(a, kind='stable'); return np.concatenate([[0], np.cumsum(np.bincount(a, minlength=N))]).astype(u4), (np.concatenate([2 * np.arange(n), 2 * np.arange(n) + 1])[o]).astype(np.int32)
@@ -130,6 +131,7 @@ class LMO(OneStep):
     def prepare(self, dq='dq'):
         self.item('ol_atoms', self.N, 'species', dq, 'v', 'xyz', 'row', 'col', 'emb', 'inp_0_weight', 'inp_0_bias', 'inp_2_weight', 'inp_2_bias', 'pair_0_weight', 'orb_0_weight', 'pan', 'pbn', 'oan', 'Tb')
         self.item('ol_pairs', self.npr, 'prs', 'xyz', 'H0', 'S', 'pan', 'pbn', 'pair_0_weight', 'pair_0_bias', 'pair_2_weight', 'pair_2_bias', 'pair_4_weight', 'pair_4_bias', 'gp10'); self.item('ol_pair_blocks', self.npr, 'prs', 'xyz', 'norb', 'gp10', 'Pm')
+    tail = 0.0                                                              # shorter learned step on weak atoms of an orbital: factor 1 - tail * 1e-4 / (1e-4 + weight) (E46); recommended 0.35
     damp, pull = False, 0.0                                                 # pull: weak pull towards the turned start orbitals, per geometry (E45)
     depth, nz0, nz1 = 2, 2, 2                                               # mixing history; Newton iterations for the inverse overlap at the first step of a geometry and at the later ones
     pre = 1                                                                 # without inverse: extra pushes after the atoms have moved (one S C and one overlap each)
@@ -159,7 +161,7 @@ class LMO(OneStep):
         if self.net: self.item('ol_couple', self.no, 'oblk', 'A', 'r', 'eg', *[f'bnet_{k}_{w}' for k in (0, 2, 4) for w in ('weight', 'bias')], 'B')
         if screen: self.screen(); self.residual()
         self.item('ol_mix', self.nx, N, 'xblk', 'orow', 'oblk', 'posX', 'Res', 'B', net, 'C', 'r', 'Rm', 'Lm')
-        k, nh = np.int32(self.it % 3), np.int32(min(self.it, self.depth)); self.item('ol_apply', self.nx, N, 'xblk', 'prow', 'prs', 'posX', 'eg', 'M', 'Pm', 'Rm', 'Lm', 'C', net, u4(k), 'hC', 'hF', np.int32(self.damp and self.it == 0), 'Gp', 'dm'); self.it += 1
+        k, nh = np.int32(self.it % 3), np.int32(min(self.it, self.depth)); self.item('ol_apply', self.nx, N, 'xblk', 'prow', 'prs', 'posX', 'eg', 'M', 'Pm', 'Rm', 'Lm', 'C', net, u4(k), 'hC', 'hF', np.int32(self.damp and self.it == 0), 'Gp', 'dm', f4(self.tail)); self.it += 1
         if nh: self('os_mix_dots', 256, u4(self.nx), k, nh, 'hC', 'hF', 'part'); self('os_mix_solve', 1, u4(256), nh, 'part', 'mix')
         self('os_mix', self.nx, k, nh, 'hF', 'mix', 'C')
     def screen(self):
@@ -183,15 +185,24 @@ class LMO2(LMO):
     """Two combined products (H C and S C in one kernel) per geometry instead of seven single ones: charges are extrapolated like the orbitals, H is built once from them, no charge prediction, no inverse overlap (E44).
     The forces use the charges of the final orbitals and are exactly those of LMO: H C changes with the charges only through S C (ol_project_shift).
     cf: part of (q - n) taken over into the history (1 / (1 + charge response)); order: 1 = density with 1 + R, 2 = 1 + R + R R; shove: extra pushes after the move (one S C each)"""
-    cf, order, shove = 0.6, 1, 0
+    cf, order, shove = 0.6, 1, 1                                         # without the push after the move long runs fail (E44)
+    pull, tail = 0.01, 0.35                                              # stable settings (E45, E46); 0, 0 and jump = False give the flow of E44
     def restart(self, x):
-        self.pauli, self.pre = 2, 0; super().restart(x); self.charges(); [cl.enqueue_copy(self.q, self.b[k], self.b['dq']) for k in ('nq', 'qs')]
+        self.pauli, self.pre, self.good = 2, 0, True; super().restart(x); self.charges(); [cl.enqueue_copy(self.q, self.b[k], self.b['dq']) for k in ('nq', 'qs')]
     def pair(self): self('os_atom_order', self.nx, 'ablk', 'C', 'Xa'); self.run('ol_apply2', (self.njob * 32,), (32,), u4(self.G), 'job', 'ywork', 'posA', 'row', 'col', 'H', 'S', 'Xa', 'HC', 'SC')
     def move(self, x): super().move(x); self.good = self.five and self.used > self.last_used; self.last_used = self.used; self.item('ol_charge_start', self.N, u4(self.slot), np.int32(self.good), 'qs', 'qh', 'nq')
     last_used = 0; damp = False                                          # damp: shorten steps that keep reversing, per orbital and atom (first step of a geometry only)
     def push(self): self.item('ol_mix', self.nx, u4(self.N), 'xblk', 'orow', 'oblk', 'posX', 'Res', 'B', np.int32(0), 'C', 'r', 'Rm', 'Lm'); self.item('ol_push', self.nx, 'Lm', 'C')
+    jump = True                                                          # geometries that the five frames do not predict: charges from the orbitals and predicted change (step of E42) instead of the last charges (E46)
+    def jump_step(self):
+        from sparse_onestep import ALPHA, PS
+        for _ in range(self.shove): self.overlap(0); self.push()
+        self.pauli = 3; self.overlap(0); self.charges(); self.hc(); self.residual()
+        if self.net: self.prepare()
+        self.new = False; self.update(np.int32(self.net), True); self.pauli = 2; self.item('ol_charge_sum', self.N, 'dq', 'dq1', f4(ALPHA * PS), 'nq')
     def estep(self):
         N, net = u4(self.N), np.int32(self.net)
+        if self.new and self.jump and not self.good: return self.jump_step()
         if not self.new: self.apply('S', 'C', 'SC'); self('os_project', self.nu, N, 'up', 'xrow', 'xblk', 'posY', 'C', 'SC', 'r', np.int32(1), 'nog'); self('os_charge_blocks', self.nx, N, 'xblk', 'orow', 'oblk', 'posY', 'C', 'SC', 'r', 'qb'); self('os_charges', self.N, 'arow', 'ablk', 'qb', 'q0', 'dq'); self('os_potential', self.N, 'gam', 'nq', 'v'); self.item('ol_charge_next', self.N, 'gam', 'dq', 'nq', f4(self.cf), 'qs', 'dv', 'v'); cl.enqueue_copy(self.q, self.b['nq'], self.b['qs'])
         else:
             for _ in range(self.shove): self.overlap(0); self.push()

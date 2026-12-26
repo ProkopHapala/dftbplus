@@ -4,7 +4,7 @@ import sys, time
 import numpy as np
 from lmo_cl import LMO2, context, molecule
 from step_size import path
-ctx, q = context(); m = molecule(sys.argv[1]); xs = path(m['x'], 'smooth', .02, 30); s = LMO2(ctx, q, m, xs, eps=float(sys.argv[2]) if len(sys.argv) > 2 else 1e-5, push=(1.0, 0.0)); s.shove = 1
+ctx, q = context(); m = molecule(sys.argv[1]); xs = path(m['x'], 'smooth', .02, 30); s = LMO2(ctx, q, m, xs, eps=float(sys.argv[2]) if len(sys.argv) > 2 else 1e-5, push=(1.0, 0.0)); s.tail, s.jump = 0.0, False; s.shove = 1
 def geo(x): s.move(x); s.estep(); s.eval_forces()
 s.restart(xs[0]); t0 = time.time(); k = 0
 while time.time() - t0 < 2: geo(xs[1 + k % 2]); k += 1; q.finish()
