@@ -870,6 +870,39 @@ Rust: `Rust_Engine_Design.md` (plan) and `lmo_topology.rs` (lists, supports, ind
 
 Commands: `train_cold.py 3.2 only mix=0 P=60`; `train_cold.py check test_dye`; `export_lmo.py <molecule>`, then in `rust_dftb`: `LMO_EXPORT=<dir>[,<dir>] cargo test --release --lib lmo_topology -- --include-ignored --nocapture`.
 
+### E51. The method as a Rust engine
+
+`lmo_engine.rs` (engine), `lmo_topology.rs` (lists, supports), `core/lbfgs.rs`, program `lmo_relax` (xyz in, relaxed xyz out). Same kernels as Python plus five small ones: new supports are decided on the host from one float8 per block, orbitals and history stay on the device.
+
+Relaxations from Lewis orbitals, start displaced by 0.3 Å, one electronic step per geometry, L-BFGS; true force = f64 diagonalization at the final geometry:
+
+| System | atoms | cold start | geometries | relaxation | largest force, engine | true |
+|---|---|---|---|---|---|---|
+| test_dye | 36 | 11 ms | 89 | 120 ms | 0.0268 | 0.0270 |
+| helicene | 104 | 34 ms | 29 | 120 ms | 0.0271 | 0.0271 |
+| ribbon6_800 | 788 | 279 ms | 39 | 888 ms | 0.0394 | 0.0420 |
+
+Limits 0.03, 0.03 and 0.05 eV/Å. Not in the times: tables, program and buffers, about 0.1 s (1.3 - 1.6 s the first time the kernels are compiled for a new number of neighbours; the driver keeps them afterwards).
+
+Rust against `lmo_cl.py`, same paths, same weights:
+
+- Mean force error on the path: helicene 0.0095 / 0.0097, GC_stack7 0.0056 / 0.0056, ribbon6_187 0.0079 / 0.0080 eV/Å (Rust / Python). At 788 - 812 atoms the forces differ by 0.0009 - 0.0012 on average.
+- Cold start: 43 / 105 ms (104 atoms), 61 / 174 (203), 229 / 1004 (812), 326 / 1077 (788), measured with the first growth schedule; engine construction with it 0.2 - 0.5 s against 0.2 - 1.9 s.
+- Geometry with new lists: 6.6 - 8.3 ms against 18 - 22 ms (104 - 203 atoms).
+- Smooth and jump geometries: the kernels are the same, so is the time within the scatter of the GPU clock (up to 30 %). The host needs 0.15 ms per geometry (45 launches, 63 with a jump step), one write, one synchronization; nothing is created unless lists are rebuilt (asserted in the test).
+
+Found on the way:
+
+- Growth of supports in step 1 of the cold start: `lmo_cl.py` never did it, because H is still zero there and the residual vanishes. Done properly it makes the stacks worse: 14561 instead of 10757 blocks at 812 atoms, 17.4 instead of 12.2 ms per smooth geometry, same accuracy. The raw Lewis residual spreads the orbitals and they stay spread. Default in Rust: growth in steps 2, 3, 5, 8.
+- `regroup()` in `lmo_cl.py` read orbital energies from A in the order of the old pairs; corrected (it only entered the energy denominators of the trimming).
+- `isfinite` is removed by `-cl-fast-relaxed-math`; the cold start tests the bits instead.
+- Work-groups of 64, 32, 16 make no difference, 8 is slower.
+- CO2 fails with an error in step 2 of the cold start (degenerate Lewis pi orbitals, as in Python). Sulfur and open shells are refused.
+
+Not tested in Rust: long paths (1000 geometries), all molecules of `molecules.npz`, relaxation of the 203-atom stack (536 geometries in E48), comparison with the shadow code on the same paths.
+
+Commands: `export_lmo.py params`; `export_lmo.py path <molecule>`; `SK_DIR=<mio-1-1> LMO_EXPORT=<dir> cargo test --release --lib follows_a_path -- --include-ignored --nocapture` (`LMO_PROFILE=<geometry>`: time of every launch); `lmo_relax in.xyz lmo_params.bin <mio-1-1> out=out.xyz ftol=0.03`.
+
 ### Correction: relation to the earlier shadow method
 - The [report of 2026-12-23](../../reports/2026-12-23_shadow_md_carried_orbitals_gpu.md) already had ONE correction per geometry without SCC, and already used a bond-flow charge kernel `(1 + b L γ)⁻¹`. The bond model of E24 is therefore not new in this project.
 - It also measured the charge strength in silicon: 3.3, 5.1, 6.3 for 71, 279, 849 atoms. Our scalar α = 0.341 is stable only up to 2.9. **For large 3D systems use a smaller α (< 1/g) or the bond model.** Carbon molecules of up to 203 atoms stay below 2.9.

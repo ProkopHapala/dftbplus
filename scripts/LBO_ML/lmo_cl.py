@@ -236,7 +236,8 @@ class LMO2(LMO):
     def regroup(self):
         """Groups of four orbitals with similar supports from the present orbitals; they become the start of restart()."""
         N, G, m = self.N, self.G, len(self.orb); B = np.zeros((G, N, 4, 4), f4); B[self.kx] = self.get('C', (self.nx, 4, 4)); X = np.empty((m, N, 4), f4); X[self.idx] = B.transpose(0, 3, 1, 2).reshape(4 * G, N, 4)[self.orb]                # [orbital, atom, ao]
-        ii = np.arange(N); g = np.arange(G); po = np.zeros((G, G), int); po[self.ko] = np.arange(self.no); e = np.empty(m); e[self.idx] = np.einsum('gii->gi', self.get('A', (self.no, 4, 4))[po[g, g]]).reshape(-1)[self.orb]; h = np.einsum('aii->ai', self.get('H', (self.nb, 4, 4))[self.pos[ii, ii]])
+        ii = np.arange(N); e = np.empty(m); e[self.idx] = self.eorb.reshape(-1)[self.orb];             # energies from the last rebuild: A itself is still in the order of the old pairs
+        h = np.einsum('aii->ai', self.get('H', (self.nb, 4, 4))[self.pos[ii, ii]])
         keep = (2 * X**2 * np.maximum(h[None] - e[:, None, None], 2.0)).sum(2) > self.eps; home = self.sn.home; keep[np.arange(m), home[:, 0]] = keep[np.arange(m), home[:, 1]] = True
         self.gr = group(keep.T); assert len(self.gr) == G; self.orb = np.array([4 * i + j for i, o in enumerate(self.gr) for j in range(len(o))]); self.idx = np.concatenate(self.gr); self.put('nog', np.array([len(o) for o in self.gr], u4))
         W = np.zeros((4 * G, N, 4), f4); W[self.orb] = (X * keep[:, :, None])[self.idx]; self.kx0 = np.array([keep[o].any(0) for o in self.gr]); self.C0 = np.ascontiguousarray(W.reshape(G, 4, N, 4).transpose(0, 2, 3, 1)[self.kx0]); self.cn0 = np.sqrt((self.C0**2).sum(1)); self.kxhome = np.array([[False] * N] * G)
@@ -257,7 +258,7 @@ class LMO2(LMO):
             if not self.fresh: self('os_potential', N, 'gam', 'nq', 'v'); self('os_hamiltonian', self.nb, 'brow', 'col', 'H0', 'S', 'v', 'H'); self.forces()
             self('os_residual', self.ny, u4(N), 'yblk', 'orow', 'oblk', 'posY', 'HC', 'SC', 'r', 'K', 'E'); E, H, S, A = self.get('E', (self.ny, 4, 4)), self.get('H', (self.nb, 4, 4)), self.get('S', (self.nb, 4, 4)), self.get('A', (self.no, 4, 4)); C, Cr, hi = self.get('C', (self.nx, 4, 4)), self.get('Cref', (self.nx, 4, 4)), self.get('hist', (5, self.nx, 4, 4))
             if not (np.isfinite(C).all() and np.isfinite(E).all()): raise FloatingPointError(f'rebuild of the lists after {self.nre} earlier ones: orbitals or residual not finite, the run had failed before')
-            ii = np.arange(N); g = np.arange(G); po = np.zeros((G, G), int); po[self.ko] = np.arange(self.no); e = np.einsum('gii->gi', A[po[g, g]]); h = np.einsum('aii->ai', H[self.pos[ii, ii]]); de = lambda k: (lambda gg, aa: np.maximum(h[aa][:, :, None] - e[gg][:, None, :], 2.0))(*np.nonzero(k)); phys = (np.arange(4) < np.where(self.z == 0, 1, 4)[:, None])
+            ii = np.arange(N); g = np.arange(G); po = np.zeros((G, G), int); po[self.ko] = np.arange(self.no); e = np.einsum('gii->gi', A[po[g, g]]); h = np.einsum('aii->ai', H[self.pos[ii, ii]]); self.eorb = e; de = lambda k: (lambda gg, aa: np.maximum(h[aa][:, :, None] - e[gg][:, None, :], 2.0))(*np.nonzero(k)); phys = (np.arange(4) < np.where(self.z == 0, 1, 4)[:, None])
             X = -E / de(ky) * phys[np.nonzero(ky)[1]][:, :, None] * own[np.nonzero(ky)[0]][:, None, :]; ly, lx = np.zeros((G, N)), np.zeros((G, N)); ly[ky] = (2 * X**2 * de(ky)).sum(1).max(1); lx[kx] = (2 * C**2 * de(kx)).sum(1).max(1)
             new = (kx & (lx > self.eps * self.leave)) | (ky & ~kx & (ly > self.eps)) | self.kxhome; full = np.zeros((G, N, 4, 4), f4); full[ky] = X
             def carry(B): f = full.copy(); f[kx] = B; return f[new]

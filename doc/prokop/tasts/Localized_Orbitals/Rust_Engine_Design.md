@@ -1,6 +1,6 @@
 # Rust engine for localized orbitals with one learned step
 
-Status 2026-12-26: step 2 of section 6 (`lmo_topology.rs`) written, index arrays identical to numpy on five systems; everything else is design. Reference implementation: `scripts/LBO_ML/lmo_cl.py` (`LMO2`), results E44 - E50 in `LABBOOK.md`.
+Status 2026-12-27: steps 1 - 7 of section 6 are written and agree with `lmo_cl.py` on short paths (E51); step 8 (shadow code on the same paths) and long paths are open. Reference implementation: `scripts/LBO_ML/lmo_cl.py` (`LMO2`), results E44 - E50 in `LABBOOK.md`.
 
 ## 1. Why
 
@@ -71,4 +71,6 @@ Targets, to be measured: less than 10 ms for a rebuild at 800 atoms; cold start 
 - Fewer launches: the kernels were merged where it paid (E44); a smooth geometry should be counted again with `prof` before further merging.
 - Lists on the GPU (IDEAS G7) only if the host version misses its target.
 - Two sets of weights (cold start, near the solution), same kernels (E50): both stay on the device.
-- Lists 2.5 ms + supports 7 - 13 ms at 788 atoms; target 10 ms nearly met.
+- Lists 2.6 ms + supports 9 ms at 788 atoms; target 10 ms nearly met. A cold start spends about a quarter to a third of its time on them, a geometry within the lists nothing.
+- The host needs 0.15 ms per geometry; what is left is GPU time. Largest parts at 104 atoms: `ol_project_shift`, `ol_apply2`, two overlaps `os_project`, `ol_project2`, `os_residual`, `os_density`.
+- Not exposed in `dftb_engine` / rhai yet; the program is `lmo_relax`.

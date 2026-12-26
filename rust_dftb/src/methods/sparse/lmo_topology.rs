@@ -9,6 +9,7 @@ use crate::core::error::{DftbError, Result};
 pub const NONE: u32 = u32::MAX;
 const BOND: f64 = 1.9; // Å: atoms closer than this turn together (ol_turn)
 const RPAIR: f64 = 4.0; // Å: reach of the learned pair blocks
+pub const REACH: f64 = 1.0; // Å: pairs up to this far outside the lists are watched
 
 /// Compressed rows with sorted columns.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -61,7 +62,7 @@ fn close(x: &[[f64; 3]], cut: f64) -> Result<Vec<Vec<(u32, f64)>>> {
 
 /// Lists that depend on the atoms only; field names are the buffer names of `lmo_cl.py`.
 #[derive(Debug, Clone, Default)]
-pub struct AtomLists { pub h: Rows, pub brow: Vec<u32>, pub hdiag: Vec<u32>, pub pairs: Vec<[i32; 4]>, pub rpairs: Vec<[i32; 2]>, pub fp: Vec<u32>, pub fl: Vec<i32>, pub gp: Vec<u32>, pub gl: Vec<i32>, pub turn: Rows, pub prs: Vec<[u32; 4]>, pub prow: Vec<u32> }
+pub struct AtomLists { pub h: Rows, pub brow: Vec<u32>, pub hdiag: Vec<u32>, pub pairs: Vec<[i32; 4]>, pub rpairs: Vec<[i32; 2]>, pub fp: Vec<u32>, pub fl: Vec<i32>, pub gp: Vec<u32>, pub gl: Vec<i32>, pub turn: Rows, pub prs: Vec<[u32; 4]>, pub prow: Vec<u32>, x0: Vec<[f64; 3]>, skin: f64, watch: Vec<(u32, u32, f64)> }
 
 /// Pairs of each atom: 2k if it is the first atom of pair k, 2k + 1 if the second.
 fn incident(n: usize, p: impl Iterator<Item = (usize, usize)>) -> (Vec<u32>, Vec<i32>) {
@@ -77,7 +78,7 @@ impl AtomLists {
     pub fn new(sp: &[usize], x: &[[f64; 3]], rcut: f64, rrep: &[[f64; 4]; 4], skin: f64) -> Result<Self> {
         let n = x.len();
         if sp.len() != n || sp.iter().any(|&s| s > 3) { return Err(DftbError::InvalidInput(format!("AtomLists::new: {} species for {n} atoms, largest index {:?} (allowed 0..=3)", sp.len(), sp.iter().max()))); }
-        let far = rrep.iter().flatten().fold(rcut.max(RPAIR), |a, &b| a.max(b)) + skin; let nb = close(x, far)?;
+        let far = rrep.iter().flatten().fold(rcut.max(RPAIR), |a, &b| a.max(b)) + skin + REACH; let nb = close(x, far)?;
         let pick = |own: bool, f: &dyn Fn(usize, usize, f64) -> bool| Rows::from_lists(&(0..n).map(|i| { let mut v: Vec<u32> = nb[i].iter().filter(|e| f(i, e.0 as usize, e.1)).map(|e| e.0).collect(); if own { let p = v.partition_point(|&j| (j as usize) < i); v.insert(p, i as u32); } v }).collect::<Vec<_>>());
         let h = pick(true, &|_, _, r| r - skin < rcut); let brow: Vec<u32> = (0..n).flat_map(|i| std::iter::repeat(i as u32).take(h.row(i).len())).collect();
         let at = |i: usize, j: usize| h.find(i, j).ok_or_else(|| DftbError::InvalidInput(format!("AtomLists::new: block {i}-{j} is missing in the list of H0 (rcut {rcut}, skin {skin})")));
@@ -91,9 +92,36 @@ impl AtomLists {
         let p4 = pick(false, &|_, _, r| r - skin < RPAIR); let (_, mirror) = p4.transpose(n); // symmetric pattern: entry k of the transpose is (i, j), its source is (j, i)
         let mut prs = Vec::with_capacity(p4.col.len());
         for i in 0..n { for k in p4.range(i) { let j = p4.col[k] as usize; prs.push([i as u32, j as u32, at(i, j)? as u32, mirror[k]]); } }
-        Ok(Self { h, brow, hdiag, pairs, rpairs, fp, fl, gp, gl, turn, prs, prow: p4.ptr })
+        let mut watch = Vec::new();
+        for i in 0..n { for &(j, r) in nb[i].iter().filter(|e| e.0 as usize > i) { for cut in [rcut, rrep[sp[i]][sp[j as usize]], RPAIR] { if r - skin >= cut && r < cut + skin + REACH { watch.push((i as u32, j, cut * cut)); } } } }
+        Ok(Self { x0: x.to_vec(), skin, watch, h, brow, hdiag, pairs, rpairs, fp, fl, gp, gl, turn, prs, prow: p4.ptr })
+    }
+    /// Do the lists contain every pair within its cutoff at `x`? Pairs left out are looked at only when the atoms have moved far enough.
+    pub fn complete(&self, x: &[[f64; 3]]) -> bool {
+        let r2 = |a: &[f64; 3], b: &[f64; 3]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2); let d = 2.0 * x.iter().zip(&self.x0).map(|(a, b)| r2(a, b)).fold(0.0, f64::max).sqrt();
+        d < self.skin || (d < self.skin + REACH && self.watch.iter().all(|&(i, j, c2)| r2(&x[i as usize], &x[j as usize]) >= c2))
     }
     pub fn max_neighbours(&self) -> usize { (0..self.h.n()).map(|i| self.h.row(i).len()).max().unwrap_or(0) }
+}
+
+/// Values stored in the order of `old`, brought to the order of `new`; pairs that `old` does not have are zero.
+pub fn remap(old: &Rows, v: &[f32], new: &Rows) -> Vec<f32> { (0..new.n()).flat_map(|i| new.row(i).iter().map(move |&j| old.find(i, j as usize).map_or(0.0, |k| v[k]))).collect() }
+
+/// Groups of up to four orbitals with similar supports (sorted atom lists): the largest free orbital takes those that differ least from the union so far (`group` in sparse_step.py; equal cases may come out differently).
+pub fn group(keep: &[Vec<u32>], n: usize) -> Vec<Vec<usize>> {
+    let m = keep.len(); let (at, _) = Rows::from_lists(keep).transpose(n); let mut order: Vec<usize> = (0..m).collect(); order.sort_by_key(|&i| std::cmp::Reverse(keep[i].len())); let mut free = vec![true; m]; let mut out = Vec::with_capacity(m / 4 + 1);
+    let (mut common, mut inside) = (vec![0usize; m], vec![usize::MAX; n]); // atoms shared with the union
+    for i in order {
+        if !free[i] { continue; }
+        common.fill(0); let (mut g, mut size) = (vec![i], 0); free[i] = false;
+        loop {
+            for &a in &keep[g[g.len() - 1]] { if inside[a as usize] != i { inside[a as usize] = i; size += 1; for &j in at.row(a as usize) { common[j as usize] += 1; } } }
+            if g.len() == 4 { break; }
+            let Some(j) = (0..m).filter(|&j| free[j]).min_by_key(|&j| size + keep[j].len() - 2 * common[j]) else { break }; g.push(j); free[j] = false;
+        }
+        out.push(g);
+    }
+    out
 }
 
 /// Supports: groups of four orbitals x atoms (`x`: C; `y`: H C and S C), kept pairs of groups (`o`) and all index arrays of the kernels.

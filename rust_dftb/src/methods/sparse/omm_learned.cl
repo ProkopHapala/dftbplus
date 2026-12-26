@@ -178,3 +178,23 @@ __kernel void ol_apply(const uint cnt, const uint N, __global const uint2* xblk,
     if (tail > 0.0f) { const float4 d = 1.0f - tail * TAIL0 / (TAIL0 + c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3); g0 *= d; g1 *= d; g2 *= d; g3 *= d; }      // shorter learned step where the orbital is weak: it overshoots there (E46, fourth review); the push keeps its full strength
     const size_t o = t + (size_t)slot * cnt; STOREB(c, hC, o); c0 += l0 - STEP * g0; c1 += l1 - STEP * g1; c2 += l2 - STEP * g2; c3 += l3 - STEP * g3; STOREB(c, hF, o);
 }
+
+// ---- New supports without moving orbitals through the host (rust_dftb/src/methods/sparse/lmo_engine.rs): the host gets one float8 per block and sends back where each new block comes from. ----
+#define FROM_Y 0x80000000u
+// Diagonal of H, one float4 per atom
+__kernel void ol_levels(const uint cnt, __global const uint* hdiag, __global const float* H, __global float4* hd) { ITEM(cnt); LOADB(h, H, hdiag[t]); hd[t] = (float4)(h0.x, h1.y, h2.z, h3.w); }
+// Norms of the blocks of S and H
+__kernel void ol_norms(const uint cnt, __global const float* S, __global const float* H, __global float2* o) { ITEM(cnt); LOADB(s, S, t); LOADB(h, H, t); o[t] = sqrt((float2)(dot(s0, s0) + dot(s1, s1) + dot(s2, s2) + dot(s3, s3), dot(h0, h0) + dot(h1, h1) + dot(h2, h2) + dot(h3, h3))); }
+// lo = norms of the four orbitals on the block, s4 = largest energy 2 c^2 (H_mm - e) of an orbital there [eV]. ask = 1: P is the residual, c = -P / (H_mm - e) is what it asks for, written to X
+__kernel void ol_weigh(const uint cnt, __global const uint2* blk, __global const uint* norb, __global const uint* nog, __global const float4* hd, __global const float4* e, __global const float* P, const int ask, __global float* X, __global float8* o) {
+    ITEM(cnt); const uint2 ga = blk[t]; const uint n = nog[ga.x]; const float4 own = (float4)(1.0f, n > 1, n > 2, n > 3), h = hd[ga.y], ei = e[ga.x]; const float on = norb[ga.y] > 1 ? 1.0f : 0.0f; LOADB(c, P, t);
+    const float4 d0 = fmax(h.x - ei, 2.0f), d1 = fmax(h.y - ei, 2.0f), d2 = fmax(h.z - ei, 2.0f), d3 = fmax(h.w - ei, 2.0f);
+    if (ask) { c0 *= -own / d0; c1 *= -on * own / d1; c2 *= -on * own / d2; c3 *= -on * own / d3; STOREB(c, X, t); }
+    const float4 l = 2.0f * (c0 * c0 * d0 + c1 * c1 * d1 + c2 * c2 * d2 + c3 * c3 * d3); o[t] = (float8)(sqrt(c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3), fmax(fmax(l.x, l.y), fmax(l.z, l.w)), 0.0f, 0.0f, 0.0f);
+}
+// Q = P in the new order, new blocks from X (Y pattern); `slots` arrays of `old` blocks behind each other in P become arrays of cnt blocks in Q
+__kernel void ol_carry(const uint cnt, const uint old, const uint slots, __global const uint* from, __global const float* P, __global const float* X, __global float* Q) {
+    ITEM(cnt); const uint f = from[t]; for (uint j = 0; j < slots; ++j) vstore16(f & FROM_Y ? vload16(f & ~FROM_Y, X) : vload16(f + (size_t)j * old, P), t + (size_t)j * cnt, Q);
+}
+// Largest squared norm of an orbital on a residual block, cnt parts (cold start only). The bits are tested because isfinite() is removed by -cl-fast-relaxed-math
+__kernel void ol_largest(const uint cnt, const uint nx, __global const float* Res, __global float* o) { ITEM(cnt); float m = 0.0f; for (uint b = t; b < nx; b += cnt) { LOADB(r, Res, b); const float4 n = r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3; m = (as_uint(n.x + n.y + n.z + n.w) & 0x7F800000u) == 0x7F800000u ? INFINITY : fmax(m, fmax(fmax(n.x, n.y), fmax(n.z, n.w))); } o[t] = m; }
