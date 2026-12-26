@@ -903,6 +903,35 @@ Not tested in Rust: long paths (1000 geometries), all molecules of `molecules.np
 
 Commands: `export_lmo.py params`; `export_lmo.py path <molecule>`; `SK_DIR=<mio-1-1> LMO_EXPORT=<dir> cargo test --release --lib follows_a_path -- --include-ignored --nocapture` (`LMO_PROFILE=<geometry>`: time of every launch); `lmo_relax in.xyz lmo_params.bin <mio-1-1> out=out.xyz ftol=0.03`.
 
+### E52. Pilot: hydrogenated silicon nanocrystals with defects
+
+Question: does the learned step work for Si/H in principle? PyTorch only (`gen_sih.mjs`, `train_sih.py`), tables pbc-0-3 (s, p on Si). Same network and flow; own weights, Si in the slot of C, silicon lengths (bonds 2.8 Å, bond tensor 3.6 Å, pair network 5.5 Å).
+
+Crystals: 78, 20 - 139 atoms, gaps 2.0 - 6.0 eV. From the FireCore generator: spheres, facets, rings of 5 and 7 (SiH2 removed / inserted), dimers, silyl. Made here: vacancy with 4 H, vacancy with two new Si-Si bonds, bond switch (rings of 5 and 7 inside). Training 51 crystals up to 86 atoms, 4 minutes; test 8 held-out small ones and crystals above 95 atoms (none in the training). Start of each path: exact localized orbitals, 23 geometries.
+
+Electronic force error [eV/Å], one step per geometry, charge factor 0.4, mean over the geometries shown by `test`, range over the paths:
+
+| | six numbers | network |
+|---|---|---|
+| small, smooth steps 0.01 - 0.04 Å | 0.001 - 0.004 | 0.001 - 0.003 |
+| 97 - 121 atoms, smooth steps 0.015 - 0.035 Å (5 paths) | 0.002 - 0.007 | 0.001 - 0.004 |
+| 118 atoms, rough steps 0.1 Å (1 path) | 0.017 - 0.022 | 0.013 - 0.014 |
+
+- **Charge factor.** With the fixed 0.6 of `train_path.py` the charges of crystals above 95 atoms diverge slowly (network: errors up to 0.44 after 23 geometries; six numbers: starts to grow), small crystals do not. 0.4 is stable, 0.25 and 0.15 are less accurate. The step at fixed charges was not the cause (overshoot 1.4 in small and large crystals). Probably the strong screening of silicon; larger crystals may need still less. `LMO2` and the Rust engine lower the factor themselves (0.2 - 0.6), not tried here.
+- **Supports are the weak point.** Large crystals (124 atoms on average):
+
+| threshold | atoms per orbital | force error, network, smooth |
+|---|---|---|
+| 1e-5 | 60 | 0.001 - 0.004 |
+| 1e-4 | 30 | 0.007 - 0.013 |
+| 1e-3 | 14 | 0.024 - 0.036 |
+
+  The network was trained at 1e-5 only. With shorter supports the truncation dominates and the network gains little; on the rough path it is then worse than the six numbers.
+- Gain of the network over the six numbers is about 1.5 x. 4 minutes of training were not better than 1.5 minutes.
+- Overshoot of the final network on large crystals is up to 1.92; above about 1.7 the five-frame history can become unstable (E45). 23 geometries went well, long paths are not tested. The penalty in the training sees only small crystals.
+
+Not tested: cold start from bond orbitals, relaxations, OpenCL / Rust (kernels contain the lengths of carbon), speed, crystals above 139 atoms, dangling bonds (open shell).
+
 ### Correction: relation to the earlier shadow method
 - The [report of 2026-12-23](../../reports/2026-12-23_shadow_md_carried_orbitals_gpu.md) already had ONE correction per geometry without SCC, and already used a bond-flow charge kernel `(1 + b L γ)⁻¹`. The bond model of E24 is therefore not new in this project.
 - It also measured the charge strength in silicon: 3.3, 5.1, 6.3 for 71, 279, 849 atoms. Our scalar α = 0.341 is stable only up to 2.9. **For large 3D systems use a smaller α (< 1/g) or the bond model.** Carbon molecules of up to 203 atoms stay below 2.9.

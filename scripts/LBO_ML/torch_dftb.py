@@ -19,7 +19,7 @@ def read_skf(a, b):
         for t in re.split(r'[,\s]+', l.strip()):
             if t: k, _, v = t.rpartition('*'); o += [float(v)] * (int(k) if k else 1)
         return o
-    L = open(f'{SK_DIR}/{a}-{b}.skf').read().split('\n'); h = nums(L[0]); i = 1; on = None
+    L = open(f'{SK_DIR}/{a}-{b}.skf').read().split('\nSpline')[0].split('\n'); h = nums(L[0]); i = 1; on = None
     if a == b: v = nums(L[1]); on = (v[1], v[2], v[6]); i = 2
     rows = [nums(l) for l in L[i + 1:i + 1 + int(h[1])]]; rows = [r for r in rows if len(r) == 20]; T = np.array(rows)
     return h[0], T[:, [5, 6, 8, 9, 15, 16, 18, 19]], on
@@ -42,7 +42,7 @@ memory_guard()
 
 class SKTables:
     def __init__(self, dev, dt=torch.float32):
-        t = {(a, b): read_skf(a, b) for a in ELEMS for b in ELEMS}; self.dr = t[('C', 'C')][0]; assert all(abs(x[0] - self.dr) < 1e-9 for x in t.values())
+        t = {(a, b): read_skf(a, b) for a in ELEMS for b in ELEMS}; self.dr = t[(ELEMS[1], ELEMS[1])][0]; assert all(abs(x[0] - self.dr) < 1e-9 for x in t.values())
         n = max(len(x[1]) for x in t.values()); T = np.zeros((len(ELEMS), len(ELEMS), n + 60, 8))
         for i, a in enumerate(ELEMS):
             for j, b in enumerate(ELEMS): x = t[(a, b)][1]; T[i, j, :len(x)] = x

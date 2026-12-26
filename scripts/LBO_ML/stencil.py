@@ -26,7 +26,7 @@ def sk_blocks(g, u):
 
 
 class Stencil(torch.nn.Module):
-    RENV = 4.0
+    RENV = 4.0; RBOND = 2.6                                               # Å; RBOND: range of the bond tensor (Si: 3.6)
     def __init__(self, base, R=4.0, W=32, L=1, v=1, T=0, U=0, H=0, P=0, G=0, F=0, N=1, B=0, c=1, bt=0.1, O=0):
         super().__init__(); self.couple, self.btol = c, bt; self.bnet = zero_last(mlp(5, 16, 2, 2)) if B else None; self.seeR, self.np = F, N; self.full, self.HS, self.pi, self.geo = U, H, P, G; self.base, self.R, self.W, self.vec = base, R, W, v; self.emb = torch.nn.Parameter(0.5 * torch.randn(4, W)); self.inp = mlp(W + 2 + 3 * G, W, W)
         self.nr = max(4, int(round((R - 0.8) / 0.35)) + 1) if R > 0 else 0; self.ne = 10; self.msg = torch.nn.ModuleList(mlp(2 * W + self.ne, W, W) for _ in range(L)); self.upd = torch.nn.ModuleList(mlp(W * (3 if v else 2), W, W) for _ in range(L))
@@ -37,7 +37,7 @@ class Stencil(torch.nn.Module):
     def shape(self, b):
         """Bond tensor T_a = sum_b f(r) u u^T (nearest neighbours, f -> 0 at 2.6 Å); returns coordination, pyramidality, planarity if switched on."""
         if not (self.geo or self.pi): return []
-        f = (1 - (b.r / 2.6)**2).clamp(min=0)**2; b.T = torch.einsum('bij,bijk,bijl->bikl', f, b.u, b.u); s = torch.einsum('bij,bijk->bik', f, b.u)
+        f = (1 - (b.r / self.RBOND)**2).clamp(min=0)**2; b.T = torch.einsum('bij,bijk,bijl->bikl', f, b.u, b.u); s = torch.einsum('bij,bijk->bik', f, b.u)
         return [torch.stack([b.T.diagonal(dim1=-2, dim2=-1).sum(-1) - 1, (s**2).sum(-1), 5 * torch.linalg.det(b.T)], -1)] if self.geo else []
 
     def sk_values(self, b):

@@ -17,17 +17,20 @@ def deform(x, kind, amp, rng=None):
     d = d - (A @ np.linalg.lstsq(A, d.ravel(), rcond=None)[0]).reshape(-1, 3); d *= amp / np.linalg.norm(d, axis=1).max(); return (y + d) @ V.T + c
 
 
+RC = 1.9        # Å, longest bond in the surroundings that define the rotation of an atom (Si: 2.8)
 W_STAY = 0.1    # Å^2, weak preference for no rotation: around a straight chain the rotation about its axis is undetermined, and noise would pick it (pi orbitals turned at random)
 
 
-def local_rotation(x0, x1, real, r, rc=1.9):
+def local_rotation(x0, x1, real, r, rc=None):
     """Best rotation of each atom's surroundings (bonded neighbours and their neighbours): [B, N, 3, 3], y = R x."""
+    rc = rc or RC
     w1 = ((r < rc) & real[:, :, None] & real[:, None]).to(x0.dtype); w = ((w1 @ w1 + w1) > 0).to(x0.dtype); d0, d1 = x0[:, None] - x0[:, :, None], x1[:, None] - x1[:, :, None]
     H = torch.einsum('bij,bijk,bijl->bikl', w, d1, d0) + W_STAY * torch.eye(3, device=x0.device, dtype=x0.dtype); U, s, Vh = torch.linalg.svd(H.double()); D = torch.ones_like(s); D[..., 2] = torch.det(U @ Vh).sign(); return (U * D[..., None, :] @ Vh).to(x0.dtype)
 
 
-def local_rotation_fast(x0, x1, real, r, rc=1.9, squarings=14):
+def local_rotation_fast(x0, x1, real, r, rc=None, squarings=14):
     """Same as local_rotation, without SVD: largest eigenvector of Horn's 4x4 quaternion matrix by repeated squaring; also fine for planar surroundings."""
+    rc = rc or RC
     w1 = ((r < rc) & real[:, :, None] & real[:, None]).to(x0.dtype); w = ((w1 @ w1 + w1) > 0).to(x0.dtype); d0, d1 = x0[:, None] - x0[:, :, None], x1[:, None] - x1[:, :, None]
     S = torch.einsum('bij,bijk,bijl->bikl', w, d0, d1) + W_STAY * torch.eye(3, device=x0.device, dtype=x0.dtype); a, b_, c = S.unbind(-2); (xx, xy, xz), (yx, yy, yz), (zx, zy, zz) = a.unbind(-1), b_.unbind(-1), c.unbind(-1)
     K = torch.stack([xx + yy + zz, yz - zy, zx - xz, xy - yx, yz - zy, xx - yy - zz, xy + yx, zx + xz, zx - xz, xy + yx, yy - xx - zz, yz + zy, xy - yx, zx + xz, yz + zy, zz - xx - yy], -1).reshape(*S.shape[:-2], 4, 4)

@@ -52,7 +52,7 @@ class Pool:
         for i, q in enumerate(mols): a, k = q['lewis'].shape; lew[i, :a, :k] = q['lewis']; home[i, :k] = q['home']
         A = Co.mT @ (b.S @ torch.tensor(lew, device=dev)); smin = torch.linalg.svdvals(A + torch.diag_embed(1 - occ)).amin(1); C = L.localize(b, Co, torch.tensor(lew, device=dev), occ); keep = L.support(b, C, b.hscc(b.dq)[0], EPS, torch.tensor(home, device=dev)); self.mask = (keep.repeat_interleave(4, 1) * b.ao[..., None] * occ[:, None]).to(f4)
         ok = (b.gap > 0.5) & (occ.sum(1) == b.nocc) & (smin > 0.1); [print(f'  Lewis start of {names[i // nv]} misses occupied space: smallest singular value {float(smin[i]):.1e}') for i in torch.nonzero(smin <= 0.1)[:, 0].tolist()]; print(f'pool: {len(mols)} states of {len(names)} molecules, {b.N} atoms padded, SCF residual {b.scf_residual:.0e}, {int((~ok).sum())} dropped (gap < 0.5 eV or bad Lewis start)'); self.ok = torch.nonzero(ok)[:, 0]
-        self.z, self.x, self.r, self.real, self.C, self.occ = b.z, b.x.to(f4), b.r.to(f4), b.real, C.to(f4) * self.mask, occ.to(f4); self.bond = (b.r < 1.9)
+        self.z, self.x, self.r, self.real, self.C, self.occ = b.z, b.x.to(f4), b.r.to(f4), b.real, C.to(f4) * self.mask, occ.to(f4); self.bond = (b.r < L.RC)
 
     def sample(self, sk, B, gen, rich=False):
         """New geometry: smooth random strain (linear + quadratic field) scaled to a largest bond change of 0.005 - 0.08 Å and at most 1 Å displacement, plus 0 - 0.03 Å noise.
