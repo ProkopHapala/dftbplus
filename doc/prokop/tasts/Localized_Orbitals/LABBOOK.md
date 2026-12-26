@@ -2,15 +2,15 @@
 
 What we asked, what we expected, what we did, what came out, and what we got wrong. Newest entries last. Ideas for the future are in [`IDEAS.md`](IDEAS.md). The idea started in the chat `/home/prokophapala/git/dftbplus/doc/prokop/chats/LocalizedOrbitals_ML.md`; all files with full paths are in §8.
 
-**Where we stand (2026-12-26, after E47).**
+**Where we stand (2026-12-26, after E48).**
 
 - **Method.** Orbitals and charges are extrapolated from five geometries and turned with the atoms, then ONE learned step. No diagonalization, no inverse of the overlap, 2 merged products with H and S plus one with S. Everything runs in sparse f32 OpenCL (`LMO2` in `lmo_cl.py`); PyTorch is only needed for training.
 - **Against the shadow code** (E39, E44; smooth path, 0.02 Å per geometry): faster and more accurate at 203 atoms (3.0 ms, 0.0050 eV/Å against 4.8 ms, 0.0086) and at 788 atoms (27 ms, 0.0047 against 65 ms, 0.0163). For small molecules shadow is faster, and it can run many molecules at once, which we cannot.
-- **Stable** (E45, E46). A weak pull to the turned start orbitals and a shorter learned step on orbital tails: 7 of 7 systems stable for 1000 geometries, 26 of 26 deformations of 1 Å. Both are ON by default in `LMO2`.
-- **Relaxation works** (E47): one electronic step per geometry needs as many geometries as exact electrons and finds the same minimum, tested up to 104 atoms and moves of 1.3 Å.
+- **Stable** (E45, E46). A weak pull to the turned start orbitals and a shorter learned step on orbital tails: 7 of 7 systems stable for 1000 geometries, 26 of 26 deformations of 1 Å. New helicene paths still failed through the charges (small gap); the charge factor now lowers itself when charges oscillate (E48). All are ON by default in `LMO2`.
+- **Relaxation works** (E47): one electronic step per geometry needs as many geometries as exact electrons and finds the same minimum, tested up to 104 atoms and moves of 1.3 Å. Lists and supports follow the atoms (E48): 203 atoms converged after moves of 4.8 Å, 788 atoms in 39 geometries (1 s).
 - **Network in use:** `roll_800_J0_c0.2.pt`. Retraining along paths gave no better accuracy (E45).
-- **Not solved:** neighbour lists and supports are not rebuilt during a run; the skin that replaces this costs 30 % of the time at 203 atoms. One step after a jump of 0.1 Å leaves 0.04-0.07 eV/Å. Not yet in the Rust engine.
-- **Next:** rebuild lists and supports on the way; then relaxation of large systems. Later: one network for many LCAO methods, [`Transferable_LCAO_Design.md`](Transferable_LCAO_Design.md).
+- **Not solved:** the start still needs a diagonalization. One step after a jump of 0.1 Å leaves 0.04-0.07 eV/Å. Not yet in the Rust engine.
+- **Next:** start orbitals without diagonalization; a cheaper jump step; an analytic preconditioner as a fair test of what the network is worth. Later: one network for many LCAO methods, [`Transferable_LCAO_Design.md`](Transferable_LCAO_Design.md).
 
 Rules for new entries: add, do not rewrite. If a result is overturned, mark the old entry and link the new one. Give script, configuration and number of seeds.
 
@@ -92,7 +92,8 @@ Test set since E11: 40 cases = 10 molecules and 4 larger systems, each with nois
 | E44 | Can we do with 2 merged products, like the shadow code? | yes, with extrapolated charges: 25 % faster again, 2.4× faster than shadow at 788 atoms | base pairs 203 fail after 400 geometries: the learned step amplifies a mode |
 | E45 | Train along paths; why do long runs fail? | weak pull to the turned start orbitals: 7 of 7 systems stable for 1000 geometries | retraining does not improve the accuracy; dye and base pairs still fail 0.5-1 Å from the start |
 | E46 | Can the step be bounded at the ends of the supports, and what helps after jumps? | yes: shorter step on tails (fourth review), 26 of 26 deformations of 1 Å survive; predicted charges after jumps, as good as exact ones | constants of the review unchanged |
-| E47 | Does a real relaxation work with one electronic step? | yes: as many geometries as exact electrons, same minimum, atoms moved up to 1.3 Å | lists and supports not rebuilt yet |
+| E47 | Does a real relaxation work with one electronic step? | yes: as many geometries as exact electrons, same minimum, atoms moved up to 1.3 Å | lists and supports not rebuilt yet (done in E48) |
+| E48 | Can lists and supports follow the atoms? | yes: 203 atoms converge in 536 geometries (moves of 4.8 Å), 788 atoms in 39 | found and cured a charge instability at small gaps |
 
 ## 3. Entries
 
@@ -746,7 +747,7 @@ Mean force error [eV/Å] of 9 geometries, eps 1e-5, 0.02 Å per geometry, ONE el
 | tails only | 2/4 | 4/4 | 4/4 | 4/4 | 2/4 | - | - | 16/20 |
 | **pull + tails** | 4/4 | 4/4 | 4/4 | 4/4 | 4/4 | 3/3 | 3/3 | **26/26** |
 
-  Both are needed: they act on different mechanisms. Mean errors: base pairs 0.0049-0.0055 (pull only 0.0080-0.0147), helicene 0.0036 instead of 0.0177 in the direction that was bad before, but 0.0030-0.0032 instead of 0.0025-0.0027 (20 % worse) in the two others; dye 0.0039-0.0066. The small molecules change by at most 15 % either way.
+  (E48: other helicene paths still fail, through the charges.) Both are needed: they act on different mechanisms. Mean errors: base pairs 0.0049-0.0055 (pull only 0.0080-0.0147), helicene 0.0036 instead of 0.0177 in the direction that was bad before, but 0.0030-0.0032 instead of 0.0025-0.0027 (20 % worse) in the two others; dye 0.0039-0.0066. The small molecules change by at most 15 % either way.
 - **Smooth path, 1000 geometries:** 7 of 7 stable. Helicene 0.0028 instead of 0.0059, others equal within 0.0002.
 - **Cost in accuracy:** ribbon 788, 24 geometries from the start: 0.0060 (neither), 0.0070 (pull), 0.0067 (tails), 0.0077 (both).
 - **Jumps** (`LMO2.jump`). If the five frames do not predict the new positions, the last charges are a bad guess. Then the step of E42 is used: charges from the orbitals, change predicted by the 14 numbers. One step after random jumps of 0.1 Å, mean error, eps 1e-5:
@@ -791,6 +792,26 @@ Mean force error [eV/Å] of 9 geometries, eps 1e-5, 0.02 Å per geometry, ONE el
 - **The skin costs time:** 203 atoms 4.0 ms instead of 3.0. So with a skin of 1.6 Å we are about as fast as shadow there. Smaller skin with rebuilding of lists and supports is the next engineering step.
 - **Limits.** 1-2 starts per molecule, starts from exact orbitals (not timed), fixed supports, times scatter by up to 30 % for small molecules (GPU clock). No relaxation at 788 atoms: the exact reference takes too long.
 
+### E48. Lists and supports rebuilt on the way; charges that become unstable at small gaps
+- **Question.** Relaxations had to know in advance how close atoms would come (skin 1.6-2.5 Å), and supports were fixed. Can both follow the atoms?
+- **Cutoff.** The Slater-Koster tables of mio-1-1 end at 5.33 Å, our lists used 6.6 Å. With 5.35 Å all printed digits of the checks are identical and an atom of the 203-atom stack has 39 neighbours in the lists. A skin of 1.2 Å would thus have been free.
+- **Rebuild** (`LMO2.rebuild`, called by `move`). When a pair that is not in the lists comes within its cutoff: new lists; an atom enters the support of an orbital if `c = Res / (H_mm - e)` would lower the energy by more than eps, and starts with c; it leaves below eps / 4. Orbitals, history, charges and the reference of the pull are carried over. Groups of four orbitals stay. Runs on the host (numpy), 13-19 ms at 203 atoms, about 0.6 s at 788 atoms (measured with 16 threads, not repeated with 8).
+- **Test on known paths** (`rebuild_test.py`: deformation up to 1.5-2 Å and back, 0.02 Å per geometry): 2-5 rebuilds. Error equal to or smaller than with lists that know the whole path (helicene, seed 2, middle of the path 0.0117 instead of 0.0189; base pairs 203 0.0007 instead of 0.0009), because supports grow where needed.
+- **A failure that E46 had missed.** Helicene, 1 Å: error 0.14-0.18 eV/Å on 2 of 3 new paths, NaN on some faster ones; the same with old lists. The CHARGES run away first (error 0.0005, 0.004, 0.06, 0.3 e) while the gap falls from 2.6 to 1.4 eV. Slower motion does not help; without five frames or with 2 steps the run is stable. Reason: the history takes n + 0.6 (q - n), too much when a small gap makes the charge response strong.
+- **No constant is right.** 0.1-0.5 cure helicene at equal accuracy. But 0.35 makes vibrating paths 1.3-2x worse and one cyanine run fails, as with 0.45.
+- **Solution** (`LMO2.adapt = 0.1`). c = correlation of (q - n) at two successive geometries; factor <- factor (1 + 0.1 c), between 0.2 and 0.6. Alternating sign lowers it. Helicene, 3 of 3 paths: worst error 0.0076. All others as before (6 smooth paths of 1000 geometries, 8 deformations); there the factor stays at 0.52-0.60.
+- **Failed:** letting the factor rise to 0.7 or 0.8. Peptide 10-25 % better, but base pairs 203 0.0066 or 0.0120 instead of 0.0050.
+- **Relaxations** (`relax_cl.py`, skin 0.4 Å):
+
+| System | geometries | true final force | largest move | rebuilds |
+|---|---|---|---|---|
+| dye / peptide / alkane / guanine-cytosine | 88 / 115 / 107 / 33 (as in E47) | 0.025-0.028 | 0.97 / 1.25 / 1.18 / 0.15 Å | 3 / 3 / 3 / 0 |
+| **base pairs 203**, limit 0.03 | **536, converged** | 0.0295 | **4.8 Å** | 15 (0.23 s in total) |
+| **ribbon 788**, limit 0.05 | **39, converged** | 0.041 | 0.35 Å | 0 |
+
+- **Time.** Base pairs 203: 3.0 ms per smooth geometry, 4.5 ms per jump; a third of the first 150 geometries are jumps, 3.9 ms on average. Shadow 4.5 ms on the first 40 geometries of the path, error 0.187, 0.032, 0.029 against ours 0.0071, 0.0024, 0.0023. Ribbon 788: 25.7 ms, about 1 s for the relaxation without the start.
+- **Limits.** No comparison with exact electrons for the two large relaxations except the final force. Start orbitals still from a diagonalization, not timed. 1 start each. Rebuild is not yet on the GPU. The rule for the charge factor reads charges back to the host.
+
 ### Correction: relation to the earlier shadow method
 - The [report of 2026-12-23](../../reports/2026-12-23_shadow_md_carried_orbitals_gpu.md) already had ONE correction per geometry without SCC, and already used a bond-flow charge kernel `(1 + b L γ)⁻¹`. The bond model of E24 is therefore not new in this project.
 - It also measured the charge strength in silicon: 3.3, 5.1, 6.3 for 71, 279, 849 atoms. Our scalar α = 0.341 is stable only up to 2.9. **For large 3D systems use a smaller α (< 1/g) or the bond model.** Carbon molecules of up to 203 atoms stay below 2.9.
@@ -816,6 +837,7 @@ Mean force error [eV/Å] of 9 geometries, eps 1e-5, 0.02 Å per geometry, ONE el
 | C (2 - O) Cᵀ is more accurate than the push | E44 | same order, the push is slightly better |
 | H and S are redundant inputs (E10) | user, 2026-12-25 | true for one parameter set only |
 | The start orbitals must be renewed far from the start (plan after E45) | fourth review, E46 | the step overshoots on orbital tails; a shorter step there is enough up to 1.3 Å |
+| Pull and tail damping make every deformation of 1 Å stable (E46) | E48 | the directions tested kept a large gap; at a small gap the charges ran away |
 | Long runs fail because the network is badly trained | E45 | mostly slow mixing among the occupied orbitals; a weak pull stops it, retraining does not |
 
 **Pattern.** Most errors came from comparing variants with each other instead of with an ideal limit. The tests that moved us forward were the minimum inside the supports, free numbers, and name tags.
@@ -830,6 +852,8 @@ Mean force error [eV/Å] of 9 geometries, eps 1e-5, 0.02 Å per geometry, ONE el
 - Training molecules must be larger than the supports, otherwise the network never sees the end of an orbital (E45).
 - Find out what grows before trying remedies: the linearized map (`growth_mode.py`) took half a minute; damping and shorter steps, tried on a guess, were useless (E45).
 - Check a new diagnostic against finite differences before training on it (E45: the first overshoot measure was wrong by a factor 10).
+- A constant tuned on the failing case can break others: the charge factor 0.35 cured helicene and killed a cyanine run (E48). Test every new default on ALL systems.
+- numpy with one thread per logical core can wait 100-200 ms for a busy core; 8 threads are set in `lmo_cl.py` (E48).
 - PyTorch processes grew to 4.3 GB of main memory. One at a time, with the guard in `torch_dftb.py` (stops below 2.5 GB free).
 
 ## 6. For a paper
@@ -897,6 +921,7 @@ Run from `scripts/LBO_ML`. Data and models go to `debug/omm_local/npy/` (not com
 | E45 | `train_path.py 6 Mp lim=1.7 g=5 rep=2 a=5e-4`, `net_test.py GC_stack7 1e-5 smooth 0.02 1000 roll_800_J0_c0.2.pt@p0.01 path_Mp.pt@p0.01`, `growth_mode.py test_dye 1e-5 roll_800_J0_c0.2.pt 10,100,215`, `pull_time.py GC_stack7` |
 | E46 | `net_test.py test_dye 1e-5 away 0.02 400 roll_800_J0_c0.2.pt@p0.01 roll_800_J0_c0.2.pt@p0.01t0.35j` (`SEED`, `DIR`), kinds `jumps` (`JUMP=0.05`), `rough`; `two_products.py GC_stack7 smooth 0.02 6 1e-5 "E42;two,shove;E46"` |
 | E47 | `relax_cl.py test_dye 0.03 200 1 exact`, `STEP=0.02 relax_cl.py GC_stack7 0.03 40 1 replay` |
+| E48 | `AMPL=1.0 NREF=8 rebuild_test.py helicene 2 0.4` (`ADAPT=0` shows the failure, `CF=0.35` a constant), `ONLY=E48 relax_cl.py GC_stack7 0.03 700 1`, `ONLY=E48 relax_cl.py ribbon6_800 0.05 150 1`, `net_test.py ... @p0.01t0.35c0.6a0.1u0.6j` |
 | E44 | `two_products.py GC_stack7 smooth 0.02 6 1e-5 "E42;two,shove"`, `long_test.py GC_stack7 1e-5`, `density_order.py` |
 | E43 | `kernel_sequence.py` (time of every launch at 29 and 203 atoms) |
 | E42 | `pauli_test.py test_dye rough 0.1`, `pauli_vs_shadow.py GC_stack7 smooth 0.02 6 1e-4 1e-5` |

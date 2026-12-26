@@ -13,7 +13,7 @@ if __name__ == '__main__':
     for x in xs[WARM:]: s.restart(x); ref.append(s.exact()[0])
     print(f'{name}, {s.N} atoms, {kind} {d} Å, eps {eps:.0e}: mean (worst) force error [eV/Å] at 1, 2 electronic steps, time, launches', flush=True)
     for v in sys.argv[6].split(';') if len(sys.argv) > 6 else VAR:
-        c, o = VAR[v]; s = S[c]; [setattr(s, k, w) for k, w in dict(dict(cf=0.6, order=1, shove=0, pull=0.0, tail=0.0, jump=False), **o).items()]; s.five = kind == 'smooth'; out = []
+        c, o = VAR[v]; s = S[c]; [setattr(s, k, w) for k, w in dict(dict(cf=0.6, order=1, shove=0, pull=0.0, tail=0.0, jump=False, adapt=0.0), **o).items()]; s.five = kind == 'smooth'; out = []
         for n in (1, 2):
             t = time.time()
             while time.time() - t < 0.7: s.restart(xs[0]); s.estep(); s.eval_forces(); q.finish()

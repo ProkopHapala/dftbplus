@@ -302,7 +302,10 @@ Verbatim: [`Review_4_Astra.md`](Review_4_Astra.md). Formulas checked by us: ener
 | F8 | One kernel for C (1 + R) and C K | safe, belongs to A2 of the plan | open |
 | F9 | Centre H and A before the approximations | small on smooth paths; needed for the transferable network | open |
 | F10 | Analytic block preconditioner instead of the network | the fair test of what ML is worth | open |
-| F11 | Causal comparison with shadow: lists, supports, start included | right; first part in E47 | partly |
+| F11 | Causal comparison with shadow: lists, supports, start included | lists and supports done (E48), start missing | partly |
+| G1 | Charge factor per orbital group or atom instead of one number | peptide gains 10-25 % with a larger factor, base pairs lose: one number cannot serve both (E48) | idea |
+| G2 | Cheaper step after jumps (now 4.5 instead of 3.0 ms, a third of a relaxation) | direct gain for the real use | idea |
+| G3 | Start orbitals without diagonalization: Lewis orbitals + a few learned steps | needed for any claim about large systems | open |
 
 ## 9. Proposed order
 

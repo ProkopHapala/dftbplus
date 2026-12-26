@@ -43,22 +43,28 @@ class Sparse:
             if extra:                                               # geometry will change: bound by the norms of the atom blocks, since overlaps that vanish by symmetry (sigma-pi in a flat molecule) appear once it is distorted
                 bn = lambda M: np.sqrt(np.add.reduceat(np.add.reduceat(M**2, sn.off[:-1], 0), sn.off[:-1], 1)); c = np.sqrt(np.add.reduceat(C**2, sn.off[:-1], 0)); v = np.maximum(c.T @ (bn(sn.S) @ c), c.T @ (bn(sn.hscc(sn.q)) @ c) / 10) > pair_tol
             ko &= (o.T @ (v @ o)) > 0; ko |= np.eye(Gn, dtype=bool); ky &= (ko.astype(f4) @ kx.astype(f4)) > 0
-        self.kx, self.ky, self.ko = kx, ky, ko; self.nb = len(ci)
+        I, dmax = self.patterns(kx, ky, ko, rp, ci); self.dmax = dmax + self.dslack
+        C = np.zeros((N * 4, Gn * 4), f4); ao = np.arange(N * 4)[(np.arange(N * 4) % 4) < np.repeat(norb, 4)]; self.ao = ao; self.orb = np.array([4 * i + j for i, g_ in enumerate(gr) for j in range(len(g_))]); self.idx = np.concatenate(gr)
+        mask = keep[sn.at]; tmp = np.zeros((sn.n, Gn * 4), f4); tmp[:, self.orb] = (C0 * mask)[:, self.idx]; C[ao] = tmp; X = C.reshape(N, 4, Gn, 4).transpose(2, 0, 1, 3)[kx]
+        th = np.array([[theta.get((k, e, l), 0.0) for l in 'sp' for k in (0, 1)] for e in sn.sym], f4); self.en = cl.cltypes.make_float4(G.E0, 1 / G.EW, 0.01, 0)
+        R = lambda x: cl.Buffer(ctx, cl.mem_flags.READ_WRITE | cl.mem_flags.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(x)); W = lambda n: R(np.zeros((n, 16), f4))
+        self.b = b = dict(**{k_: R(v_) for k_, v_ in I.items()}, Xa=W(self.nx), row=R(rp), col=R(ci), brow=R(brow), th=R(th), nog=R(np.array([len(g_) for g_ in gr], np.uint32)),
+            H0=R(mats[2]), S=R(mats[3]), H=W(self.nb), gam=R(sn.gam.astype(f4)), q0=R(sn.q0.astype(f4)), dq=R(np.zeros(N, f4)), v=R(np.zeros(N, f4)), qb=R(np.zeros(self.nx, f4)),
+            C=R(X), hC=W(3 * self.nx), hF=W(3 * self.nx), part=R(np.zeros((256, 8), f4)), mix=R(np.zeros(2, f4)), SC=W(self.ny), HC=W(self.ny), U=W(self.ny), E=W(self.ny), r=W(self.no), Zm=W(self.no), A=W(self.no), L=W(self.no), L2=W(self.no), D=W(self.nb), W=W(self.nb))
+        self.C0 = X; self.p = cl.Program(ctx, extra + open(SRC + 'methods/sparse/omm_sparse.cl').read() + (open(SRC + 'methods/sparse/omm_learned.cl').read() if extra else '')).build(options=[f'-DDMAX={self.dmax}', '-cl-mad-enable', '-cl-fast-relaxed-math', *opts]); self.k = {}
+        self.bytes = sum(x.size for x in b.values()); self.prof = None
+
+    dslack = 0                                                      # room for more neighbours of an atom in the compiled kernels (lists rebuilt on the way)
+    def patterns(self, kx, ky, ko, rp, ci):
+        """Index arrays of the supports: kx group x atom (C), ky (H C, S C), ko group x group. Returns the arrays by buffer name and the largest number of neighbours."""
+        N, Gn = self.N, len(kx); brow = np.repeat(np.arange(N), np.diff(rp)); self.kx, self.ky, self.ko = kx, ky, ko; self.nb = len(ci)
         def pat(k): r, c = np.nonzero(k); p = np.full(k.shape, NONE, np.uint32); p[r, c] = np.arange(len(r)); return np.concatenate([[0], np.cumsum(k.sum(1))]).astype(np.uint32), np.array([r, c], np.uint32).T.copy(), p
         xrow, xblk, posX = pat(kx); _, yblk, posY = pat(ky); orow, oblk, posO = pat(ko); mir = posO[oblk[:, 1], oblk[:, 0]]; u = np.nonzero(oblk[:, 0] <= oblk[:, 1])[0]; up = np.array([oblk[u, 0], oblk[u, 1], u, mir[u]], np.uint32).T.copy()
         a, g = np.nonzero(kx.T); ablk = np.array([posX[g, a], g], np.uint32).T.copy(); arow = np.concatenate([[0], np.cumsum(kx.sum(0))]).astype(np.uint32)
         self.nx, self.ny, self.no, self.nu = len(xblk), len(yblk), len(oblk), len(up)
         posA = np.full((N, Gn), NONE, np.uint32); posA[a, g] = np.arange(len(a)); ay, gy = np.nonzero(ky.T); ywork = np.array([posY[gy, ay], gy], np.uint32).T.copy(); y0 = np.concatenate([[0], np.cumsum(ky.sum(0))])
         job = np.array([(i, s_, y0[i + 1], 0) for i in range(N) for s_ in range(y0[i], y0[i + 1], 32)], np.uint32); self.njob = len(job); dmax = int(np.diff(rp).max())
-        C = np.zeros((N * 4, Gn * 4), f4); ao = np.arange(N * 4)[(np.arange(N * 4) % 4) < np.repeat(norb, 4)]; self.ao = ao; self.orb = np.array([4 * i + j for i, g_ in enumerate(gr) for j in range(len(g_))]); self.idx = np.concatenate(gr)
-        mask = keep[sn.at]; tmp = np.zeros((sn.n, Gn * 4), f4); tmp[:, self.orb] = (C0 * mask)[:, self.idx]; C[ao] = tmp; X = C.reshape(N, 4, Gn, 4).transpose(2, 0, 1, 3)[xblk[:, 0], xblk[:, 1]]
-        th = np.array([[theta.get((k, e, l), 0.0) for l in 'sp' for k in (0, 1)] for e in sn.sym], f4); self.en = cl.cltypes.make_float4(G.E0, 1 / G.EW, 0.01, 0)
-        R = lambda x: cl.Buffer(ctx, cl.mem_flags.READ_WRITE | cl.mem_flags.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(x)); W = lambda n: R(np.zeros((n, 16), f4))
-        self.b = b = dict(xrow=R(xrow), xblk=R(xblk), yblk=R(yblk), oblk=R(oblk), orow=R(orow), up=R(up), mir=R(mir), posX=R(posX), posY=R(posY), posO=R(posO), job=R(job), ywork=R(ywork), posA=R(posA), Xa=W(self.nx), arow=R(arow), ablk=R(ablk), row=R(rp), col=R(ci), brow=R(brow), th=R(th), nog=R(np.array([len(g_) for g_ in gr], np.uint32)),
-            H0=R(mats[2]), S=R(mats[3]), H=W(self.nb), gam=R(sn.gam.astype(f4)), q0=R(sn.q0.astype(f4)), dq=R(np.zeros(N, f4)), v=R(np.zeros(N, f4)), qb=R(np.zeros(self.nx, f4)),
-            C=R(X), hC=W(3 * self.nx), hF=W(3 * self.nx), part=R(np.zeros((256, 8), f4)), mix=R(np.zeros(2, f4)), SC=W(self.ny), HC=W(self.ny), U=W(self.ny), E=W(self.ny), r=W(self.no), Zm=W(self.no), A=W(self.no), L=W(self.no), L2=W(self.no), D=W(self.nb), W=W(self.nb))
-        self.C0 = X; self.p = cl.Program(ctx, extra + open(SRC + 'methods/sparse/omm_sparse.cl').read() + (open(SRC + 'methods/sparse/omm_learned.cl').read() if extra else '')).build(options=[f'-DDMAX={dmax}', '-cl-mad-enable', '-cl-fast-relaxed-math', *opts]); self.k = {}
-        self.bytes = sum(x.size for x in b.values()); self.prof = None
+        return dict(xrow=xrow, xblk=xblk, yblk=yblk, oblk=oblk, orow=orow, up=up, mir=mir, posX=posX, posY=posY, posO=posO, job=job, ywork=ywork, posA=posA, arow=arow, ablk=ablk), dmax
 
     def __call__(self, kn, cnt, *args):
         key = (kn,) + tuple(a if isinstance(a, str) else int(a) for a in args if isinstance(a, (str, np.integer))); wg = 32 if kn == 'os_apply' else 1 if kn == 'os_mix_solve' else 64
