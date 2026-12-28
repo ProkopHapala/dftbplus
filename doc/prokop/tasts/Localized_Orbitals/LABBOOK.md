@@ -112,6 +112,7 @@ Test set since E11: 40 cases = 10 molecules and 4 larger systems, each with nois
 | E67 | Do the network, Coulomb and other new kernels hold in Rust at 10 000 atoms? | yes: 11.7 ms at 10 234 atoms (old 39.9), 7.95 ms on the stack of 10 005; 45x faster than shadow at 2042 atoms; no O(N²) memory left | 85 % of the time is orbital products near the memory bandwidth; a rebuild costs 14 geometries and is not in these timings |
 | E68 | Can a rebuild of lists and supports cost about one geometry? | yes at 10 000 atoms: 156 -> 16.5 ms (1.3 geometries), all lists made on the GPU, equal to the host lists; 11 - 19 % of a geometry on paths with 0.04 Å steps | small systems: floor of 4 ms; cold start still on the host |
 | E69 | Can slaved tails or spherical supports make short orbitals accurate? (static, no training, interim) | tail with feedback on the core removes 64 - 92 % of the short core's force error at convergence; hard spheres are 3.4 - 5x worse than amplitude supports of equal size on the ribbon, the loss is in the long groups | with one step per geometry the gain is smaller and paths fail: needs training; several rows missing |
+| E71 | Do spheres work when frontier orbitals get a larger radius than deep ones? (static) | yes on the ribbon: two guessed radii 2.9x better than one; own radius per orbital equals today's supports at equal cost | stack: energy does not predict width and spheres hold 3 - 5x too many atoms; no dynamics yet |
 | E70 | Does a rebuild through spatial cells beat the dense GPU route? (interim) | not yet: equal within the spread at 10 234 atoms; checked at 762 atoms only | default stays the dense route |
 
 ## 3. Entries
@@ -1219,6 +1220,17 @@ Commands (`SK_DIR` = pbc-0-3): `train_sih.py cut 1e-4`; `train_sih.py rough 1e-4
 - **State:** `rebuild=gpu_cells` in `lmo_bench` (`lmo_cells.rs`, `omm_cells.cl`); cells of 3.38 Å built on the host, searches through the cells around each owner, sets as bits over the group's own neighbourhood, prefix sums on the GPU (3 host waits instead of 20). The default stays the dense route of E68.
 - **Checked only at 762 atoms** (lists equal to the host's). **No gain shown yet:** 762 atoms 3.5 -> 3.2 ms; at 10 234 atoms 16 - 23 ms for both, the spread is larger than the difference. Neighbour search 46 -> 6 µs and transposed tables 327 -> 57 µs at 762 atoms, but pairs of groups 282 -> 529 µs.
 - **Upper limit of what cells can give at 10 234 atoms:** the dense steps are about 2.3 ms of 16.5; writing the terms 2.9, tolerance test of pairs 2.8, boundary residual 1.9.
+
+### E71. Spheres with a radius per orbital class (2026-12-28, static, no training)
+- **Question (user):** the sphere rows of E69 used one radius for all orbitals. Frontier orbitals need a larger radius than deep sigma orbitals, as today's rule already gives. Does that remove the loss? Design note: [`Bounding_Volumes_Design.md`](Bounding_Volumes_Design.md).
+- **Method:** `slaved_tail_test.py static <system> c<frontier>@<deep>@<e cut> b,fn+_L`; classes by orbital energy e = cᵀHc cut in the largest gap (ribbon -9.5 eV, stack -10 eV); sphere around the weight centroid of each orbital; groups never mix classes. Row b = optimum inside the support, no network. Log `debug/omm_local/tails/classes.log`, `radii_static.log`.
+- **Ribbon 6x24, force error b / with tail and feedback, cost core / with tail:** 8 Å + 4 Å: 0.119 / 0.058 at 0.33 / 0.52; 9 + 4.5: 0.086 / 0.045 at 0.40 / 0.57; 10 + 5: 0.073 / 0.035 at 0.49 / 0.62. One radius 6 Å: 0.343 / 0.137 at 0.35 / 0.57. Today's rule 3e-3: 0.153 / 0.063 at 0.26 / 0.50; 1e-3: 0.067 / 0.030 at 0.35 / 0.60.
+- **Own radius for every orbital** (bounding sphere of today's rule): at 3e-3 0.090 / 0.042 at cost 0.31 / 0.51; at 1e-3 0.037 / 0.019 at 0.45 / 0.64. **As good as today's supports at equal cost.**
+- **So one radius for all was the cause of the loss in E69.** On the ribbon the 140 orbitals above the gap are exactly the pi orbitals and the widest ones (43 atoms against 14 at 1e-3).
+- **Stack 203 atoms: the energy rule fails** (33 of 119 frontier orbitals among the widest; all orbitals 9 - 13 atoms), and every sphere holds 3 - 5x more atoms than the orbital uses (neighbouring molecules): cost 1.4 - 3.1 against 0.50 - 0.55 for today's rule, with force errors 0.0004 - 0.015 against 0.039 - 0.069. A sphere as the stored support is the wrong shape there; as a bound for the search it is fine.
+- **Si nanocrystal 136 atoms:** energies within 0.6 eV, radii 6.4 - 6.8 Å: one radius is natural. Errors not measured.
+- **Checked by me:** the rows of the ribbon and the stack against the log.
+- **Open:** dynamics; training for confined orbitals; radius rule from the orbital's spread instead of its energy; restriction to the own molecule on stacks.
 
 ### Correction: relation to the earlier shadow method
 - The [report of 2026-12-23](../../reports/2026-12-23_shadow_md_carried_orbitals_gpu.md) already had ONE correction per geometry without SCC, and already used a bond-flow charge kernel `(1 + b L γ)⁻¹`. The bond model of E24 is therefore not new in this project.

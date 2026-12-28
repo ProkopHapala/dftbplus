@@ -12,10 +12,13 @@ Density of X = Q + T, energy E = 2 tr(P H0) + 1/2 dq gamma dq with dq from P S, 
     eng  P = X (2 - O) X', O = X'SX without the tail-tail part between different orbitals (first order, as the engine)
     lin  P = Q (2 - O) Q' + Q T' + T Q', O = Q'SQ + Q'ST + T'SQ: strictly linear in T
 Run (SK_DIR = mio-1-1; DEV = cpu (default) or cuda; cuda only through the lock files):
-  python3 slaved_tail_test.py static <system,...> <core eps,...> [rows,...]      system: test molecule, stack<k>, ribbon<w>x<L>, or set<j> = batch j of the 8 test batches of E60 (last geometry)
+  python3 slaved_tail_test.py static <system,...> <core eps,...> [rows,...]      system: test molecule, stack<k> (with SIH=<kernel>: crystal of train_sih.py), ribbon<w>x<L>, or set<j> = batch j of the 8 test batches of E60 (last geometry)
       a core is a number (eps, support per orbital), u<eps> (united over the group of 4), s<R>, h<R> (sphere of R Å around the centre of the group), see core_of()
   python3 slaved_tail_test.py path <core eps,...> <variant,...> [long=150] [batches=0,1,..] [budget=<seconds>: skip stored results, stop in time]      dynamics of E60; variants see VARIANTS
   python3 slaved_tail_test.py terms <system,...> <core eps,...>            length of the term lists
+  python3 slaved_tail_test.py widths <system,...> <eps,...>              radii of the supports against orbital energy
+  python3 slaved_tail_test.py crossing <system> <core,...> [n=12]           jumps of the error when atoms enter or leave the supports
+  python3 slaved_tail_test.py grouping <system,...> <core eps,...>         padding by the groups of 4
   python3 slaved_tail_test.py table <static|path>                           averages of everything stored so far
 Results are appended as npz to debug/omm_local/tails."""
 import os, sys, time, glob, resource
@@ -24,18 +27,21 @@ import numpy as np, torch
 import core_tail_test as X
 from sparse_step import group
 T, TP, L, D, pace, f4, f8 = X.T, X.TP, X.L, X.D, X.pace, X.f4, X.f8; torch.set_num_threads(2); DEV = os.environ.get('DEV', 'cpu'); T.dev = TP.dev = DEV; OUT = f'{D.ROOT}/../tails'; NET = os.environ.get('NET', 't_tail_8000'); os.makedirs(OUT, exist_ok=True)
+SIH = os.environ.get('SIH')                                               # name of a trained kernel of train_sih.py: hydrogenated silicon crystals (tables pbc-0-3) instead of H, C, N, O
+if SIH: import train_sih as TS; T.tables = lambda m, dt: (setattr(D, 'SK_DIR', f'{T.SL}/pbc-0-3'), D.SKTables(DEV, dt))[1]
 at4 = lambda m: m.reshape(m.shape[0], m.shape[1] // 4, 4, -1).amax(2)                                # AO mask -> atom mask
 ao4 = lambda k, b, occ: k.to(f8).repeat_interleave(4, 1) * b.ao[..., None] * occ[:, None]
 
 
 def network():
+    if SIH: n = TS.network(SIH).to(DEV).double(); n.base.t = n.base.t.detach().double(); return n, 0.0
     n = T.network(NET); n = n.double(); n.base.t = n.base.t.detach().double(); return (n.base if n.only else n), (0.0 if n.raw else T.shift('mio'))
 
 
 # ---------------------------------------------------------------- state, density, forces
 def groups(mask, occ):
     """[B, G, 4] orbital numbers of the groups of the engine; padded orbitals and empty places = m."""
-    m = mask.shape[2]; k = at4(mask).bool().cpu().numpy(); gr = [group(k[i][:, :int(occ[i].sum())]) for i in range(len(k))]; G = max(map(len, gr)); g = np.full((len(k), G, 4), m)
+    m = mask.shape[2]; k = at4(mask).bool().cpu().numpy(); on = [np.nonzero(o)[0] for o in occ.cpu().numpy()]; gr = [[o[q] for q in group(k[i][:, o])] for i, o in enumerate(on)]; G = max(map(len, gr)); g = np.full((len(k), G, 4), m)
     for i, q in enumerate(gr):
         for j, o in enumerate(q): g[i, j, :len(o)] = o
     return torch.tensor(g, device=mask.device)
@@ -103,7 +109,7 @@ def coupled(b, st, gr, eg, reg, T0, it=60, tol=1e-4, om=False):
 
 def shell_of(b, K, how, long):
     """Atoms next to the core [B, N, m]: H = reached by H, S (blocks not zero at this geometry); L = also in the long support; number = distance in Å."""
-    N = b.N; k = at4(K); near = (b.S.reshape(b.B, N, 4, N, 4).abs().amax((2, 4)) > 0) | (b.H0.reshape(b.B, N, 4, N, 4).abs().amax((2, 4)) > 0) if how in 'HL' else b.r < float(how); near = near & b.real[:, None] & b.real[:, :, None]; s = ((near.to(f8) @ k) > 0) & (k == 0); return s & (at4(long) > 0) if how == 'L' else s
+    N = b.N; k = at4(K); near = (b.S.reshape(b.B, N, 4, N, 4).abs().amax((2, 4)) > 0) | (b.H0.reshape(b.B, N, 4, N, 4).abs().amax((2, 4)) > 0) if how in 'HL' else b.r < float(how); near = near & b.real[:, None] & b.real[:, :, None]; s = ((near.to(k.dtype) @ k) > 0) & (k == 0); return s & (at4(long) > 0) if how == 'L' else s
 
 
 def region_of(b, K, gr, how, long, occ):
@@ -128,22 +134,23 @@ def tail(b, st, gr, reg, kind, mod=None, K=None, occ=None, info=None):
 ETA = float(os.environ.get('ETA', 5.0))                                   # eV, above all occupied levels: strength of the restoring force towards orthonormal orbitals
 
 
-def relax(b, Q, K, occ, gr, slave=None, its=int(os.environ.get('ITS', 150)), tol=2e-5, depth=8, push=True):
-    """Converged orbitals inside K with their own charges. push=True: minimum of the energy with the first-order inverse overlap, tr[(2 - O)(A - ETA O)] (functional of Ordejon and Mauri): its minimum is near orthonormal and fits the first-order density of the engine. push=False: energy minimum with the exact inverse, orbitals overlap freely (floor of the core; useless with a first-order inverse).
+def relax(b, Q, K, occ, gr, slave=None, its=int(os.environ.get('ITS', 150)), tol=2e-5, depth=8, push=True, wall=None):
+    """wall [B, 4N, m] in eV: penalty 2 sum wall C^2 added to the energy (soft confinement); only here, never in the errors.
+    Converged orbitals inside K with their own charges. push=True: minimum of the energy with the first-order inverse overlap, tr[(2 - O)(A - ETA O)] (functional of Ordejon and Mauri): its minimum is near orthonormal and fits the first-order density of the engine. push=False: energy minimum with the exact inverse, orbitals overlap freely (floor of the core; useless with a first-order inverse).
     slave(b, st) -> T: the gradient is that of Q + T(Q), taken inside K, so T acts back on Q as a self-energy. Block solve as preconditioner, Anderson mixing per sample."""
     hC, hG = [], []; T_ = 0 * Q; q = None; I = torch.diag_embed(occ)
     for k in range(its):
         if slave: sq = state(b, Q, occ, dq=q); sq['qin'] = q if q is not None else sq['q']; T_ = slave(b, sq)
         C = Q + T_
         if push:
-            SC = b.S @ C; O = C.mT @ SC; q = b.atoms(2 * ((C @ (2 * I - O)) * SC).sum(-1)) - b.q0; H, _ = b.hscc(q); HC = H @ C; A = C.mT @ HC; g = (HC - ETA * SC) @ (2 * I - O) - SC @ (A - ETA * O); g = K * g; W = C.mT @ g; d = 4 * (ETA - torch.diagonal(A, dim1=1, dim2=2)).clamp(min=1.0); st = state(b, C, occ, H=H); R = g - SC @ W; Gp = -C @ (W * 2 / (d[:, None] + d[..., None]))
+            SC = b.S @ C; O = C.mT @ SC; q = b.atoms(2 * ((C @ (2 * I - O)) * SC).sum(-1)) - b.q0; H, _ = b.hscc(q); HC = H @ C; A = C.mT @ HC; g = (HC - ETA * SC) @ (2 * I - O) - SC @ (A - ETA * O); g = g + wall * C if wall is not None else g; g = K * g; W = C.mT @ g; d = 4 * (ETA - torch.diagonal(A, dim1=1, dim2=2)).clamp(min=1.0); st = state(b, C, occ, H=H); R = g - SC @ W; Gp = -C @ (W * 2 / (d[:, None] + d[..., None]))
         else: st = state(b, C, occ); q = st['q']; g = st['Res'] @ st['Z']; R = st['Res']; Gp = 0.5 * Q * (occ - torch.diagonal(st['O'], dim1=1, dim2=2))[:, None]
         e = float((K * g).abs().max())
         if not np.isfinite(e): raise FloatingPointError(f'relax: not finite in iteration {k}')
         if os.environ.get('VERBOSE') and k % 10 == 0: print(f'      relax {k}: gradient {e:.1e}, overlap {float((st["O"] - I).abs().max()):.1e}')
         if e < tol: break
         # with push the preconditioner is symmetric and positive (projected on both sides), needed for stability. Factor 0.2: projected functions of neighbouring atoms overlap, the sum of the block solves overshoots (largest eigenvalue of M (H - e S) 4.6 for the peptide), and the charges respond
-        Y = 0.2 * K * solve4(b, st, gr, -K * R, eig4(b, st, 'block'), 0.5)[0]; Y = Y - C @ (st['SC'].mT @ Y) if push else Y; G = K * (Y + Gp); hC.append(Q); hG.append(G); hC, hG = hC[-depth - 1:], hG[-depth - 1:]; Qn = Q + G
+        ks = K if wall is None else K / (1 + wall / 15).sqrt(); Y = 0.2 * ks * solve4(b, st, gr, -ks * R, eig4(b, st, 'block'), 0.5)[0]; Y = Y - C @ (st['SC'].mT @ Y) if push else Y; G = K * (Y + Gp); hC.append(Q); hG.append(G); hC, hG = hC[-depth - 1:], hG[-depth - 1:]; Qn = Q + G
         if len(hG) > 1:
             dG = torch.stack([G - y for y in hG[:-1]], 1).flatten(2); M = dG @ dG.mT; tr = M.diagonal(dim1=1, dim2=2).sum(-1)[:, None, None]; c = torch.linalg.solve(M + (1e-9 * tr + 1e-26) * torch.eye(M.shape[-1], device=Q.device, dtype=f8), dG @ G.flatten(1)[..., None])[..., 0]
             for j in range(len(hG) - 1): Qn = Qn - c[:, j, None, None] * (Q - hC[j] + G - hG[j])
@@ -168,13 +175,20 @@ def learned_step(b, C, n, mask, occ, I, net):
 
 
 # ---------------------------------------------------------------- systems
+def system(name):
+    """Molecule and geometry on the smooth path of bench_two.py (0.02 Å per geometry): <name>#<k>, without # the last of 48."""
+    name, k = name.split('#') if '#' in name else (name, -1)
+    if SIH: return {m['name']: m for m in np.load(f'{TS.OUT}/molecules.npz', allow_pickle=True)['data']}[name], int(k)
+    import bench_two as B; return B.system(name), int(k)
+
+
 def problem(name, sk):
     """One geometry with exact electrons: b, C0 (exact localized orbitals), occ, long support, function core(eps), reference E, dq, F, pi share."""
     if name[:3] == 'set':
         Ps = [P for P in torch.load(f'{D.ROOT}/multi_mio_test.pt', weights_only=False, mmap=True) if P['eps'] <= 2e-5 and P['good'].any()]; P = T.on_gpu(Ps[int(name[3:])]); k = len(P['X']) - 1; ok = P['good']; z, x, occ = P['z'][ok], P['X'][k][ok].double(), P['occ'][ok].double(); b = D.Batch(sk, z, x); C, E = b.exact(tol=1e-8, dq=P['ref'][k][1][ok].double()); m = occ.shape[1]; C = torch.nn.functional.pad(C, (0, m - C.shape[2]))
         Rot = L.local_rotation_fast(P['X'][0][ok].double(), x, z >= 0, P['r0'][ok].double()); C0 = L.localize(b, C, L.rotate(P['C0'][ok].double(), Rot), occ); w = T.Walk(P, {'mio': T.tables('mio', f4)}, {'mio': 0.0}); core = lambda e: X.core(P, w, e)[ok].double(); long = P['mask'][ok].double(); names = [n for n, o in zip(P['names'], ok.tolist()) if o]; kind = 'large' if P['rough'] else 'small'
     else:
-        import bench_two as B; m = B.system(name); x = torch.tensor(B.path(m['x'], 'small', 48)[-1])[None].to(DEV); z = torch.tensor(m['z'])[None].to(DEV); b = D.Batch(sk, z, x); fn = f'{OUT}/exact_{name}.npz'; old = np.load(fn) if os.path.exists(fn) else None
+        from step_size import path as walk; m, k = system(name); x = torch.tensor(walk(m['x'], 'smooth', .02, 48, 3)[k])[None].to(DEV); z = torch.tensor(m['z'])[None].to(DEV); b = D.Batch(sk, z, x); fn = f'{OUT}/exact_{"sih_" if SIH else ""}{name}.npz'; old = np.load(fn) if os.path.exists(fn) else None
         if old is not None and np.array_equal(old['x'], x.cpu().numpy()): C, E, b.dq, b.gap, b.scf_residual = (torch.tensor(old[k]).to(DEV) for k in ('C', 'E', 'dq', 'gap', 'res'))
         else: C, E = b.exact(tol=1e-8); np.savez(fn, x=x.cpu().numpy(), C=C.cpu().numpy(), E=E.cpu().numpy(), dq=b.dq.cpu().numpy(), gap=b.gap.cpu().numpy(), res=b.scf_residual)
         occ = torch.ones(1, C.shape[2], dtype=f8, device=DEV); C0 = L.localize(b, C, torch.tensor(m['lewis']).to(DEV)[None].double(), occ); H = b.hscc(b.dq)[0]; home = torch.tensor(m['home']).to(DEV)[None]; long = ao4(L.support(b, C0, H, 1e-5, home), b, occ); core = lambda e: ao4(L.support(b, C0, H, e, b.atoms(C0**2).topk(2, dim=1).indices.mT), b, occ) * long; names, kind = [name], 'single'
@@ -191,30 +205,95 @@ def near_groups(c, occ, size=4):
     """Groups of orbitals with near centres c, the outermost orbitals first, each with its nearest free ones: no scattered leftovers, unlike group() of sparse_step.py (ribbon6x24: largest distance to the centre of the group 1.7 Å against 45)."""
     B, m = c.shape[:2]; out = torch.full((B, m, size), m, device=c.device)
     for i in range(B):
-        x = c[i, :int(occ[i].sum())].cpu().numpy(); free = np.ones(len(x), bool); n = 0
+        on = torch.nonzero(occ[i])[:, 0]; x = c[i, on].cpu().numpy(); free = np.ones(len(x), bool); n = 0
         for k in np.argsort(-np.linalg.norm(x - x.mean(0), axis=1)):
             if not free[k]: continue
-            q = np.where(free, np.linalg.norm(x - x[k], axis=1), np.inf); j = np.argsort(q)[:size]; j = j[np.isfinite(q[j])]; free[j] = False; out[i, n, :len(j)] = torch.tensor(j, device=c.device); n += 1
+            q = np.where(free, np.linalg.norm(x - x[k], axis=1), np.inf); j = np.argsort(q)[:size]; j = j[np.isfinite(q[j])]; free[j] = False; out[i, n, :len(j)] = on[torch.tensor(j, device=c.device)]; n += 1
     return out
 
 
+def edge_groups(c, occ, K, size=4):
+    """As group() of sparse_step.py (most similar supports), but starting with the outermost orbitals instead of the largest supports: the leftovers are then near each other."""
+    B, m = c.shape[:2]; out = torch.full((B, m, size), m, device=c.device); a = at4(K).cpu().numpy() > 0
+    for i in range(B):
+        on = np.nonzero(occ[i].cpu().numpy())[0]; x = c[i].cpu().numpy()[on]; k = a[i][:, on].T.astype(np.float32); sz = k.sum(1); free = np.ones(len(on), bool); n = 0
+        for j in np.argsort(-np.linalg.norm(x - x.mean(0), axis=1)):
+            if not free[j]: continue
+            g = [j]; free[j] = False; u = k[j].copy()
+            while len(g) < size and free.any(): d = np.where(free, u.sum() + sz - 2 * (k @ u), 1e9); q = d.argmin(); g.append(q); free[q] = False; u = np.maximum(u, k[q])
+            out[i, n, :len(g)] = torch.tensor(on[g], device=c.device); n += 1
+    return out
+
+
+def criterion(p):
+    """Weight of every atom in every orbital that decides today's supports, 2 C^2 max(H_aa - e, 2 eV) summed over the atom [B, N, m] (support() in lo_torch.py), and the orbital energies e."""
+    if 'crit' not in p: b, C = p['b'], p['C0']; H = b.hscc(p['dq'])[0]; e = (C * (H @ C)).sum(1); p['crit'] = b.atoms(2 * C**2 * (torch.diagonal(H, dim1=1, dim2=2)[..., None] - e[:, None]).clamp(min=2.0)), e
+    return p['crit']
+
+
+def radii(p, spec):
+    """One radius per orbital around its own weight centroid [B, m]. a<eps>: the farthest atom that the criterion keeps; q<f>: smallest radius that holds the part f of the summed criterion; c<Rw>@<Rs>@<e0>: Rw for orbitals with e > e0, Rs for the others; k<x>: x times the root mean square distance of its weight."""
+    w, e = criterion(p); d = torch.cdist(p['x'], centres(p)[0]); d = torch.where(p['b'].real[..., None], d, 0.0)
+    if spec[0] == 'a': return torch.where(w > float(spec[1:]), d, 0.0).amax(1)
+    if spec[0] == 'c': Rw, Rs, e0 = map(float, spec[1:].split('@')); return torch.where(e > e0, Rw, Rs)
+    if spec[0] == 'k': return float(spec[1:]) * (centres(p)[1] * d**2).sum(1).sqrt()
+    o = d.argsort(1); c = torch.gather(w, 1, o).cumsum(1); k = (c < float(spec[1:]) * c[:, -1:]).sum(1, keepdim=True).clamp(max=d.shape[1] - 1); return torch.gather(torch.gather(d, 1, o), 1, k)[:, 0]
+
+
+def bonded(p, main, n):
+    """Atoms at most n bonds away from the main atoms [B, 2, m] of every orbital [B, N, m]; n >= 99: same molecule. Bond: r < 1.3 (sum of covalent radii)."""
+    rc = torch.tensor([dict(H=.31, C=.76, N=.71, O=.66, Si=1.11)[e] for e in D.ELEMS], dtype=f8, device=p['x'].device)[p['z'].clamp(min=0)]; b = p['b']; A = ((b.r < 1.3 * (rc[:, None] + rc[..., None])) & b.real[:, None] & b.real[..., None]).to(f4); k = torch.zeros(*b.real.shape, main.shape[2], dtype=f4, device=main.device).scatter_(1, main, 1.0)
+    for _ in range(n if n < 99 else b.N):
+        q = ((A @ k + k) > 0).to(f4)
+        if bool((q == k).all()): break
+        k = q
+    return k.bool()
+
+
+def spheres(x, s):
+    """Supports of the groups [B, N, m] at positions x: every orbital a sphere of its fixed radius around the centre of its start weights, united over fixed groups. s: r, w, g, main, ok from core_of()."""
+    w, g, m = s['w'], s['g'], s['r'].shape[1]; k = ((torch.cdist(x, torch.einsum('bnm,bnk->bmk', w, x)) <= s['r'][:, None] + 1e-6) & s['ok']).scatter(1, s['main'], True); i = g.flatten(1)[:, None].expand(-1, k.shape[1], -1); q = torch.gather(torch.nn.functional.pad(k, (0, 1)), 2, i).reshape(*k.shape[:2], -1, 4).any(-1, keepdim=True).expand(-1, -1, -1, 4).flatten(2); return torch.zeros(*k.shape[:2], m + 1, dtype=torch.bool, device=k.device).scatter_(2, i, q)[..., :-1]
+
+
 def core_of(p, spec):
-    """Core mask of a number (eps of core(), per orbital) or of a name: u<eps> = the same, united over the groups of 4, as the engine stores it; s<R> = sphere: all atoms within R Å of the weight centroid of the group, the same support for its 4 orbitals; h<R> = sphere around the atom nearest to that centroid; o<R> = every orbital its own sphere around its own centroid. The two main atoms of every orbital always belong to the support (reported if outside)."""
+    """Core mask of a number (eps of core(), per orbital) or of a name: u<eps> = the same, united over the groups of 4, as the engine stores it; s<R> = sphere: all atoms within R Å of the weight centroid of the group, the same support for its 4 orbitals; h<R> = sphere around the atom nearest to that centroid; o<R> = every orbital its own sphere around its own centroid; n<eps>, m<eps> = as u<eps>, but united over near_groups() or edge_groups(); w<Rc>@<R0>@<h> = sphere Rc with a soft wall for row b: penalty rising smoothly from 0 at R0 to h eV at Rc; a<eps>, q<f>, k<x>, c<Rw>@<Rs>@<e0> = own sphere of every orbital, see radii(), united over groups of 4 similar spheres; with +m<d> the radius grows by d Å (a<eps>, q<f> put it exactly at an atom, which then enters and leaves all the time when the atoms move); with +b<n> behind it only atoms within n bonds of the two main atoms (99: same molecule); e<k> = ellipsoid of k standard deviations of the orbital weights of the group (covariance + (0.5 Å)^2), groups edge_groups(); d<k> = the same with near_groups(); y<R>@<eps> = hybrid: orbitals that belong to a long group today (long_groups()) as u<eps>, all others spheres s<R>. The two main atoms of every orbital always belong to the support (reported if outside)."""
     if not isinstance(spec, str): return p['core'](spec)
     b, occ = p['b'], p['occ']
-    if spec[0] == 'u': K = p['core'](float(spec[1:])); g = groups(K, occ)
+    if spec[0] == 'y':                                                   # each kind is grouped among its own
+        R, e = spec[1:].split('@'); far = long_groups(p)[:, None].to(f8); out = 0
+        for q, sel in (('u' + e, far), ('s' + R, 1 - far)): o_ = occ * sel[:, 0]; out = out + (core_of(dict(p, occ=o_, sub=1), q) if o_.sum() else 0)
+        return out
+    if spec[0] in 'aqck':                                                # own sphere of every orbital, united over groups of similar spheres
+        sp, _, nb = spec.partition('+b'); sp, _, mg = sp.partition('+m'); r = radii(p, sp) + float(mg or 0); c, w = centres(p); main = w.topk(2, dim=1).indices; ok = b.real[..., None] & (bonded(p, main, int(nb)) if nb else True); k = (torch.cdist(p['x'], c) <= r[:, None] + 1e-9) & ok; k.scatter_(1, w.topk(2, dim=1).indices, True); K = ao4(k, b, occ); cl = r == r.amax(1, keepdim=True); g = edge_groups(c, occ, K) if spec[0] != 'c' else torch.cat([edge_groups(c, occ * q, K) for q in (cl, ~cl)], 1); u = torch.zeros(b.B, b.N, occ.shape[1] + 1, dtype=torch.bool, device=occ.device); n1 = float(at4(K).sum() / occ.sum())
+        for i in range(b.B):
+            for q in g[i]:
+                q = q[q < occ.shape[1]]
+                if len(q): u[i][:, q] = k[i][:, q].any(1, keepdim=True)
+        K = ao4(u[..., :-1], b, occ); p['sph'] = dict(r=r, w=w, g=g, main=main, ok=ok)
+        if spec[0] == 'c': n = at4(K); n0 = k.to(f8).sum(1); print('  classes, never mixed in a group: ' + '; '.join(f'{nm} {int((q & (occ > 0)).sum())} orbitals, own sphere {float((n0 * q * occ).sum() / (q * occ).sum()):.1f} atoms, in groups {float((n.sum(1) * q * occ).sum() / (q * occ).sum()):.1f}' for nm, q in (('frontier', cl), ('deep', ~cl))))
+        print(f'  core {spec}: own spheres {n1:.1f} atoms per orbital, radii 10 / 50 / 90 % {[round(float(r[occ > 0].quantile(v)), 1) for v in (.1, .5, .9)]} Å; united over the groups {float(at4(K).sum() / occ.sum()):.1f}'); return K
+    if spec[0] == 'w':                                                   # soft wall: list = sphere Rc, penalty h * smoothstep from R0 to Rc
+        Rc, R0, h = map(float, spec[1:].split('@')); K = core_of(p, f's{Rc:g}'); d = torch.cdist(p['x'], p['centre'][:, :-1]); q = ((d - R0) / (Rc - R0)).clamp(0, 1); p['wall'] = h * (q * q * (3 - 2 * q)).repeat_interleave(4, 1); return K
+    if spec[0] in 'ed': c, w = centres(p); g = near_groups(c, occ) if spec[0] == 'd' else edge_groups(c, occ, p['core'](1e-3))
+    elif spec[0] in 'unm': K = p['core'](float(spec[1:])) * occ[:, None]; g = near_groups(centres(p)[0], occ) if spec[0] == 'n' else edge_groups(centres(p)[0], occ, K) if spec[0] == 'm' else groups(K, occ)
     elif spec[0] in 'sho':
-        c, w = centres(p); g = near_groups(c, occ, 1 if spec[0] == 'o' else 4)
+        c, w = centres(p); g = p['fixed'] if 'fixed' in p else near_groups(c, occ, 1 if spec[0] == 'o' else 4)
     else: raise ValueError(f'unknown core {spec}')
     m = occ.shape[1]; pad = torch.nn.functional.pad; k = torch.zeros(b.B, b.N, m + 1, dtype=torch.bool, device=occ.device); p['centre'] = torch.zeros(b.B, m + 1, 3, dtype=f8, device=occ.device); lost = 0
     for i in range(b.B):
         for q in g[i]:
             q = q[q < m]
             if not len(q): continue
-            if spec[0] == 'u': k[i][:, q] = at4(K)[i][:, q].bool().any(1, keepdim=True); continue
+            if spec[0] in 'unm': k[i][:, q] = at4(K)[i][:, q].bool().any(1, keepdim=True); continue
+            if spec[0] in 'ed': v = w[i][:, q].mean(1); o = v @ p['x'][i]; y = p['x'][i] - o; Q = (y * v[:, None]).T @ y + 0.25 * torch.eye(3, dtype=f8, device=v.device); s = ((y @ torch.linalg.inv(Q)) * y).sum(1) < float(spec[1:])**2; s = s & b.real[i]; hm = w[i][:, q].topk(2, dim=0).indices.flatten(); lost += int((~s[hm]).sum()); s[hm] = True; k[i][:, q] = s[:, None]; p['centre'][i, q] = o; continue
             o = c[i, q].mean(0); o = p['x'][i, ((p['x'][i] - o).norm(dim=1) + 99 * ~b.real[i]).argmin()] if spec[0] == 'h' else o; s = ((p['x'][i] - o).norm(dim=1) < float(spec[1:])) & b.real[i]; hm = w[i][:, q].topk(2, dim=0).indices.flatten(); lost += int((~s[hm]).sum()); s[hm] = True; k[i][:, q] = s[:, None]; p['centre'][i, q] = o
     if lost: print(f'  core {spec}: {lost} main atoms of orbitals lay outside their sphere and were added')
     return ao4(k[..., :m], b, occ)
+
+
+def shape(y):
+    """Aspect ratio (roots of the two largest eigenvalues of the scatter of the atoms y) and reach from their centre."""
+    y = y - y.mean(0); e = torch.linalg.eigvalsh(y.T @ y); return float((e[2] / e[1].clamp(min=1e-9)).sqrt()), float(y.norm(dim=1).max())
 
 
 def long_groups(p):
@@ -224,8 +303,26 @@ def long_groups(p):
         for q in g[i]:
             q = q[q < m]
             if not len(q): continue
-            y = p['x'][i][k[i][:, q].any(1)]; y = y - y.mean(0); e = torch.linalg.eigvalsh(y.T @ y); out[i, q] = bool((e[2] / e[1].clamp(min=1e-9)).sqrt() > 3) or bool(y.norm(dim=1).max() > 15)
+            a, r = shape(p['x'][i][k[i][:, q].any(1)]); out[i, q] = a > 3 or r > 15
     return out
+
+
+def wide(p, eps=1e-3):
+    """Orbitals above the largest gap of the orbital energies e = c'Hc between 10 and 90 % of the orbitals [B, m]; gap edges of the first sample."""
+    e = criterion(p)[1]; out = torch.zeros_like(e, dtype=torch.bool); ed = []
+    for i in range(len(e)): on = p['occ'][i] > 0; v = e[i][on].sort().values; n = len(v); a, z = int(.1 * n), max(int(.9 * n), int(.1 * n) + 1); j = a + int((v[a + 1:z + 1] - v[a:z]).argmax()); ed.append((float(v[j]), float(v[j + 1]))); out[i] = on & (e[i] > 0.5 * (v[j] + v[j + 1]))
+    return out, ed[0]
+
+
+def widths(systems, cores):
+    """Are orbitals of higher energy wider? Radii of today's supports against e, and what the groups of 4 mix."""
+    sk = T.tables('mio', f8); rk = lambda v: v.argsort().argsort().double(); cor = lambda a, c: float(np.corrcoef(a.cpu(), c.cpu())[0, 1])
+    for name in systems:
+        p = problem(name, sk); occ = p['occ']; m = occ.shape[1]; e = criterion(p)[1][0]; w, ed = wide(p); w = w[0]; pi = pi_share(p['b'], p['C0'])[0]
+        print(f'  {name}: e percentiles 0 / 10 / 25 / 50 / 75 / 90 / 100 % {[round(float(e.quantile(v)), 1) for v in (0, .1, .25, .5, .75, .9, 1)]} eV; largest gap {ed[0]:.2f} to {ed[1]:.2f} eV, {int(w.sum())} orbitals above, {int((~w).sum())} below; pi-like (share > 0.7) above {int((w & (pi > .7)).sum())}, below {int((~w & (pi > .7)).sum())}')
+        for ec in cores:
+            r = radii(p, f'a{ec}')[0]; K = p['core'](ec); n = at4(K)[0].sum(0); q = lambda v: '/'.join(f'{float(v.quantile(x)):.1f}' for x in (.1, .5, .9)); g = [o[o < m] for o in groups(K, occ)[0]]; g = [o for o in g if len(o)]; k = at4(K)[0].bool(); bl = sum(float(k[:, o].any(1).sum()) for o in g); mix = [o for o in g if 0 < int(w[o].sum()) < len(o)]; rat = torch.stack([r[o].max() / r[o].min().clamp(min=0.5) for o in g]); f = torch.stack([k[:, o].any(1).sum() * len(o) / k[:, o].sum() for o in g]); bm = sum(float(k[:, o].any(1).sum()) for o in mix)
+            print(f'    eps {ec:.0e}: radius 10/50/90 % wide {q(r[w])}, short {q(r[~w])} Å; atoms wide {q(n[w].double())}, short {q(n[~w].double())}; correlation of e with radius {cor(e, r):.2f} (ranks {cor(rk(e), rk(r)):.2f}), with atoms {cor(e, n.double()):.2f} (ranks {cor(rk(e), rk(n.double())):.2f}) | blocks of groups {bl:.0f}, of single orbitals / 4 {float(n.sum()) / 4:.0f}: padding {bl / float(n.sum()) * 4:.2f}; groups that mix wide and short {len(mix)} of {len(g)} ({bm / bl * 100:.0f} % of the blocks), largest / smallest radius in a group median {float(rat.median()):.2f}, 90 % {float(rat.quantile(.9)):.2f}; padding of mixed groups {np.mean([float(k[:, o].any(1).sum() * len(o) / k[:, o].sum()) for o in mix]) if mix else 0:.2f}, of the others {np.mean([float(k[:, o].any(1).sum() * len(o) / k[:, o].sum()) for o in g if not any(o is z for z in mix)]):.2f}', flush=True)
 
 
 def orbital_errors(p, X_):
@@ -249,9 +346,10 @@ def static(systems, cores, rows):
             for how in ('ex', 'eng', 'lin'): E, dq, F = force(sk, p['z'], p['x'], Q, Tl, occ, how, K); r[how] = torch.stack([(E - Ex) / nat * 1e3, ((dq - qx).pow(2).sum(1) / nat).sqrt(), eF(F), (F - Fx).norm(dim=-1).amax(1)], -1)
             w = (Tl**2).sum(1) / (Q**2).sum(1).clamp(min=1e-12); wm, ws = w.sum() / no, w.amax(); hi, lo = ((w * g * occ).sum() / (g * occ).sum().clamp(min=1) for g in ((pi > 0.7).to(f8), (pi <= 0.7).to(f8))); na = lambda M: float(at4(M).sum() / no); sz = (na(K), na(reg) if reg is not None else 0.0); g = lambda how, j: float(r[how][:, j].abs().clamp(min=1e-9).log().mean().exp())
             if p['kind'] == 'single' and np.isfinite(g('ex', 0)):          # which orbitals carry the energy error; do orbitals in spheres stay centred
-                oe = orbital_errors(p, Q + Tl); lgr = p.setdefault('longgr', long_groups(p)); note += f' | error per orbital, long today ({int(lgr.sum())}) {float(oe[lgr].mean()) if lgr.any() else 0:.3f} meV, compact ({int((~lgr).sum())}) {float(oe[~lgr].mean()):.3f}'
-                if isinstance(eps, str) and eps[0] in 'sho':
-                    def where(Y): u = (Y**2).reshape(1, b.N, 4, -1).sum(2)[0]; u = u / u.sum(0); d = torch.cdist(p['x'][0], p['centre'][0, :-1]); return (torch.einsum('nm,nk->mk', u, p['x'][0]) - p['centre'][0, :-1]).norm(dim=1), (u * ((d > float(eps[1:]) - 1) & (d <= float(eps[1:])))).sum(0), (u * (d > float(eps[1:]) - 1)).sum(0), (u * (d > float(eps[1:]))).sum(0)
+                oe = orbital_errors(p, Q + Tl); lgr = p.setdefault('longgr', long_groups(p)); wd = p.setdefault('wide', wide(p)[0]); note += f' | wide orbitals ({int(wd.sum())}) {float(oe[wd].mean()):.3f} meV, short ({int((~wd).sum())}) {float(oe[~wd].mean()):.3f}'; note += f' | error per orbital, long today ({int(lgr.sum())}) {float(oe[lgr].mean()) if lgr.any() else 0:.3f} meV, compact ({int((~lgr).sum())}) {float(oe[~lgr].mean()):.3f}'
+                if isinstance(eps, str) and eps[0] in 'show':
+                    Rc = float(eps[1:].split('@')[0])
+                    def where(Y): u = (Y**2).reshape(1, b.N, 4, -1).sum(2)[0]; u = u / u.sum(0); d = torch.cdist(p['x'][0], p['centre'][0, :-1]); return (torch.einsum('nm,nk->mk', u, p['x'][0]) - p['centre'][0, :-1]).norm(dim=1), (u * ((d > Rc - 1) & (d <= Rc))).sum(0), (u * (d > Rc - 1)).sum(0), (u * (d > Rc)).sum(0)
                     (s0, bq, _, _), (s1, bx, _, ox) = where(Q), where(p['C']  * 0 + C0); note += f' | centroid to centre {float(s0.mean()):.2f} Å (max {float(s0.max()):.2f}; exact {float(s1.mean()):.2f}), weight in the outer 1 Å {float(bq.mean()):.1e} (max {float(bq.max()):.1e}; exact orbital there {float(bx.mean()):.1e}, outside {float(ox.mean()):.1e}, max {float(ox.max()):.1e})'
             print(f'  {lab_(eps):>7s} {row:8s} atoms {sz[0]:5.1f} + {sz[1]:5.1f} | energy {g("ex", 0):8.4f} meV/atom, charge {g("ex", 1):.5f} e, force {g("ex", 2):.5f} (max {float(r["ex"][:, 3].max()):.4f}) | eng {g("eng", 0):8.4f} {g("eng", 1):.5f} {g("eng", 2):.5f} | lin {g("lin", 0):8.4f} {g("lin", 1):.5f} {g("lin", 2):.5f} | |T|²/|Q|² {float(wm):.1e} (max {float(ws):.1e}, pi {float(hi):.1e}, sigma {float(lo):.1e}) {note} {time.time() - t1:.0f} s', flush=True)
             for i in range(b.B): out.append((lab[i], p['kind'], row, eps, *sz, float(wm), *[float(v) for how in ('ex', 'eng', 'lin') for v in r[how][i]]))
@@ -265,7 +363,7 @@ def static(systems, cores, rows):
             def region(how):
                 return region_of(b, K, gr, how, long, occ)
             if 'a' in rows: show('a', ec, Q0, Z0, K)
-            Q1, _, q1, e, n = relax(b, Q0, K, occ, gr); s1 = state(b, Q1, occ); s1['qin'] = s1['q']
+            wall = p.pop('wall', None); Q1, _, q1, e, n = relax(b, Q0, K, occ, gr, wall=wall); s1 = state(b, Q1, occ); s1['qin'] = s1['q']
             if 'b' in rows: show('b', ec, Q1, Z0, K, note=f'last change {e:.0e} after {n}, overlap {float((s1["O"] - torch.diag_embed(occ)).abs().max()):.3f}')
             if 'bv' in rows: Qv, _, _, e, n = relax(b, Q0, K, occ, gr, push=False); show('bv', ec, Qv, Z0, K, note=f'gradient {e:.0e} after {n}')
             if 'bn' in rows or any(r[:2] == 'n_' for r in rows): Qn, qn, d = learned(b, Q0, K, occ, mod); sn = state(b, Qn, occ, dq=qn); sn['qin'] = qn
@@ -359,7 +457,7 @@ def count(kx, ky, ko, adj, ks=None, fb=False):
 def terms(systems, cores):
     sk = T.tables('mio', f8)
     for name in systems:
-        p = problem(name, sk); b, occ, C0 = p['b'], p['occ'], p['C0']; N = b.N; H = b.hscc(p['dq'])[0]; bn = lambda M: M[0].reshape(N, 4, N, 4).pow(2).sum((1, 3)).sqrt().cpu().numpy() * (b.real[0][:, None] & b.real[0][None]).cpu().numpy(); s_, h_ = bn(b.S), bn(H); adj = (b.r[0].cpu().numpy() < 5.35) | np.eye(N, dtype=bool); ref = None
+        p = problem(name, sk); b, occ, C0 = p['b'], p['occ'], p['C0']; N = b.N; H = b.hscc(p['dq'])[0]; bn = lambda M: M[0].reshape(N, 4, N, 4).pow(2).sum((1, 3)).sqrt().cpu().numpy() * (b.real[0][:, None] & b.real[0][None]).cpu().numpy(); s_, h_ = bn(b.S), bn(H); adj = (((s_ > 0) | (h_ > 0)) if SIH else b.r[0].cpu().numpy() < 5.35) | np.eye(N, dtype=bool); ref = None
         def lists_of(M):
             k = at4(M)[0].bool().cpu().numpy(); gr = group(k); kx = np.array([k[:, g].any(1) for g in gr]); ky = (kx.astype(f4n) @ adj) > 0; ko = (kx.astype(f4n) @ ky.T) > 0; c = ((C0 * M)[0].cpu().numpy()**2).reshape(N, 4, -1).sum(1)**0.5; v = np.maximum(c.T @ (s_ @ c), c.T @ (h_ @ c) / 10) > 3e-4; o = np.zeros((k.shape[1], len(gr)), f4n); o[np.concatenate(gr), np.repeat(np.arange(len(gr)), [len(g) for g in gr])] = 1; ko &= (o.T @ (v @ o)) > 0; ko |= np.eye(len(gr), dtype=bool); ky &= (ko.astype(f4n) @ kx) > 0; return kx, ky, ko, gr
         f4n = np.float32; kl, yl, ol, gl = lists_of(p['long'])
@@ -372,6 +470,28 @@ def terms(systems, cores):
             if ec == 1e-5: continue
             for sh, ks in (('L', ~kx & lg & ((kx.astype(f4n) @ adj) > 0)), ('H', ~kx & ((kx.astype(f4n) @ adj) > 0))):
                 for fb in (False, True): e = count(kx, ky, ko, adj, ks, fb)[2]; print(f'       + tail, shell {sh} {ks.sum(1).mean():5.1f} atoms per group{", feedback" if fb else "          "}: extra {sum(e.values()) / sum(ref):.2f}, all {(so + sa + sum(e.values())) / sum(ref):.2f}   [{" ".join(f"{k} {v / 1e6:.2f}M" for k, v in e.items())}]')
+
+
+def crossing(name, cores, n=12, first=30):
+    """Optimum inside supports that follow the atoms, at n consecutive geometries (0.02 Å per geometry), groups and start orbitals of the first one: how much the error of energy and forces changes from one geometry to the next, when atoms enter or leave the supports."""
+    sk = T.tables('mio', f8); R = {c: [] for c in cores}; keep = {}; gr0 = None
+    for k in range(first, first + n):
+        p = problem(f'{name}#{k}', sk); b, occ = p['b'], p['occ']; p['C0'] = p['C0'] if gr0 is None else L.localize(b, p['C'], L.rotate(C0, L.local_rotation_fast(x0, p['x'], b.real, r0)), occ); C0, x0 = p['C0'], p['x']; r0 = b.r if gr0 is None else r0; gr0 = near_groups(centres(p)[0], occ) if gr0 is None else gr0; p['fixed'] = gr0; Ex, qx, Fx = force(sk, p['z'], p['x'], p['C'], 0 * p['C'], occ, 'ex', None)
+        for c in cores:
+            K = core_of(p, c); Q, _, _, e, it = relax(b, L_push(b, C0, K, occ), K, occ, groups(K, occ), wall=p.pop('wall', None), its=200, tol=1e-4); E, _, F = force(sk, p['z'], p['x'], Q, 0 * Q, occ, 'ex', K); a = at4(K).bool(); R[c].append((float((E - Ex) / b.N * 1e3), (F - Fx)[0], int((a ^ keep[c]).sum()) / float(occ.sum()) if c in keep else 0., e, float(a.sum() / occ.sum()))); keep[c] = a
+    for c in cores:
+        E, F, x, e, a = zip(*R[c]); F = torch.stack(F); rms = F.pow(2).sum((1, 2)).div(F.shape[1]).sqrt(); d = F[1:] - F[:-1]; dr = d.pow(2).sum((1, 2)).div(F.shape[1]).sqrt(); da = d.norm(dim=-1).amax(1); dE = np.abs(np.diff(E)); print(f'  {name} {lab_(c):12s} atoms {np.mean(a):5.1f}, entering or leaving per orbital and geometry {np.mean(x[1:]):.2f} | force error {float(rms.mean()):.4f} eV/Å | its change per geometry: rms median {float(dr.median()):.4f}, largest {float(dr.max()):.4f}; one atom largest {float(da.max()):.4f} | energy error {np.mean(E):.3f} meV/atom, change median {np.median(dE):.4f}, largest {dE.max():.4f} | gradient left {max(e):.0e}', flush=True)
+
+
+def grouping(systems, cores):
+    """How far apart the orbitals of one group are and what the common support costs: atom blocks of the groups against (blocks of the orbitals) / 4, for the groups of the engine (u), nearest centres (n), similar supports from the edge inwards (m)."""
+    sk = T.tables('mio', f8)
+    for name in systems:
+        p = problem(name, sk); occ = p['occ']; c = centres(p)[0]; m = occ.shape[1]
+        for e in cores:
+            K = p['long'] if e == 1e-5 else p['core'](e); k = at4(K)[0].bool(); no = float(k.sum()) / 4
+            for lab, g in (('u similar supports (engine)', groups(K, occ)), ('n nearest centres', near_groups(c, occ)), ('m similar, from the edge', edge_groups(c, occ, K))):
+                g = [q[q < m] for q in g[0]]; g = [q for q in g if len(q)]; sp = torch.cat([(c[0, q] - c[0, q].mean(0)).norm(dim=1) for q in g]); far = torch.stack([torch.cdist(c[0, q], c[0, q]).max() for q in g]); at = torch.stack([k[:, q].any(1).sum() for q in g]).double(); ow = torch.stack([k[:, q].sum(0).double().mean() for q in g]); sh = np.array([shape(p['x'][0][k[:, q].any(1)]) for q in g]); print(f'  {name} {e:.0e} {lab:28s} groups {len(g):4d}, centre to centre of the group mean {float(sp.mean()):5.2f} Å, largest pair distance median {float(far.median()):5.2f}, 90 % {float(far.quantile(.9)):5.2f}, max {float(far.max()):5.2f}, groups over 6 Å: {int((far > 6).sum()):3d} | blocks {float(at.sum()):7.0f} against {no:7.0f} without padding ({float(at.sum()) / no:.2f}), in the groups over 6 Å {float((at * (far > 6)).sum() / at.sum()) * 100:4.1f} % | sum of squares {float((at**2).sum()) / float((ow**2).sum()):.2f} | shape of the groups: aspect median {np.median(sh[:, 0]):.2f}, 90 % {np.quantile(sh[:, 0], .9):.2f}, max {sh[:, 0].max():.2f}; reach median {np.median(sh[:, 1]):.1f} Å, max {sh[:, 1].max():.1f}; long groups (aspect > 3 or reach > 15 Å) {int(((sh[:, 0] > 3) | (sh[:, 1] > 15)).sum())}')
 
 
 def table(what):
@@ -395,8 +515,12 @@ def table(what):
 
 
 if __name__ == '__main__':
-    a = [q for q in sys.argv[2:] if '=' not in q]; kw = dict(q.split('=') for q in sys.argv[2:] if '=' in q); fl = lambda s: [q if q[0] in 'usho' else float(q) for q in s.split(',')]
+    a = [q for q in sys.argv[2:] if '=' not in q]; kw = dict(q.split('=') for q in sys.argv[2:] if '=' in q); fl = lambda s: [q if q[0] in 'ushonmywedaqck' else float(q) for q in s.split(',')]
     if sys.argv[1] == 'table': table(a[0])
+    elif sys.argv[1] == 'widths': widths(a[0].split(','), fl(a[1]))
+    elif sys.argv[1] == 'crossing':
+        with torch.no_grad(): crossing(a[0], fl(a[1]), int(kw.get('n', 12)))
+    elif sys.argv[1] == 'grouping': grouping(a[0].split(','), fl(a[1]))
     elif sys.argv[1] == 'terms': terms(a[0].split(','), fl(a[1]))
     elif sys.argv[1] == 'path': path(fl(a[0]), a[1].split(','), int(kw.get('long', 150)), [int(q) for q in kw.get('batches', '0,1,2,3,4,5,6,7').split(',')], float(kw.get('budget', 0)))
     elif sys.argv[1] == 'static':
