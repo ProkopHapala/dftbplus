@@ -25,6 +25,7 @@ pub mod harness;
 pub mod omm;
 pub mod omm_local;
 pub mod lmo_engine;
+pub mod lmo_lists;
 pub mod lmo_topology;
 pub mod resolvent;
 pub mod response;

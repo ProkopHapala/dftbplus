@@ -111,6 +111,8 @@ Test set since E11: 40 cases = 10 molecules and 4 larger systems, each with nois
 | E66 | Does the gain of the term lists hold in the Rust engine at 10 000 atoms? | yes: 40.9 -> 17.9 ms at 10 234 atoms, 1.7 - 2.3x at all sizes; 33x faster than shadow at 2042 atoms; a rebuild 808 -> 200 - 270 ms | Coulomb is 30 % at 10 000 atoms; pair kernels are near the memory bandwidth; forces depend on the grouping at 0.01 eV/Å |
 | E67 | Do the network, Coulomb and other new kernels hold in Rust at 10 000 atoms? | yes: 11.7 ms at 10 234 atoms (old 39.9), 7.95 ms on the stack of 10 005; 45x faster than shadow at 2042 atoms; no O(N²) memory left | 85 % of the time is orbital products near the memory bandwidth; a rebuild costs 14 geometries and is not in these timings |
 | E68 | Can a rebuild of lists and supports cost about one geometry? | yes at 10 000 atoms: 156 -> 16.5 ms (1.3 geometries), all lists made on the GPU, equal to the host lists; 11 - 19 % of a geometry on paths with 0.04 Å steps | small systems: floor of 4 ms; cold start still on the host |
+| E69 | Can slaved tails or spherical supports make short orbitals accurate? (static, no training, interim) | tail with feedback on the core removes 64 - 92 % of the short core's force error at convergence; hard spheres are 3.4 - 5x worse than amplitude supports of equal size on the ribbon, the loss is in the long groups | with one step per geometry the gain is smaller and paths fail: needs training; several rows missing |
+| E70 | Does a rebuild through spatial cells beat the dense GPU route? (interim) | not yet: equal within the spread at 10 234 atoms; checked at 762 atoms only | default stays the dense route |
 
 ## 3. Entries
 
@@ -1198,6 +1200,25 @@ Commands (`SK_DIR` = pbc-0-3): `train_sih.py cut 1e-4`; `train_sih.py rough 1e-4
 - **Result:** one rebuild at 10 234 atoms 156 -> 16.5 ms (1.3 geometries). On a path with 0.04 Å steps (a rebuild every 10 - 14 geometries) the amortized cost falls from about 100 % to 11 % of a geometry (stack 10 005: 18 - 19 %).
 - **Check of mine:** 10 234 atoms, geometry with a rebuild 30.3 ms (GPU) against 188.7 ms (host); at 3066 atoms six rebuilds equal to the host rebuild in all 34 arrays and 19 - 21 million terms.
 - **Open:** cold start on the host; small systems keep a floor of about 4 ms per rebuild; stack 10 005 rests on 2 rebuilds (NaN at geometry 26, known problem).
+
+### E69. Short orbitals with slaved tails, and spherical supports: static test without training (2026-12-28, interim)
+- **Question:** can a tail that is recomputed from the boundary residual at every geometry (IDEAS M8) give back the accuracy lost by a short core? Are spherical supports (M11) as good as supports chosen by amplitude? Code `scripts/LBO_ML/slaved_tail_test.py` (`static`, `path`, `terms`, `table`), logs `debug/omm_local/tails/`. No training. Force errors in eV/Å against exact diagonalization.
+- **A tail used only for density and forces gives little:** 9 - 24 % of the short core's force error with the local solve, 18 - 38 % with today's network (`t_tail_8000`).
+- **The tail must act back on the core** (core residual gets H T - S T A). Converged, with today's network, core eps 1e-3: stack 203 atoms 0.0615 -> 0.0048, ribbon 6x24 0.149 -> 0.050, ribbon 6x12 0.166 -> 0.059 (64 - 92 % of the error gone). Long support for comparison: 0.0013 and 0.0032. Cost proxy (terms of the lists, long support = 1): core 0.35 - 0.53, with tail and feedback 0.60 - 0.89.
+- **One learned step per geometry, 150 geometries (paths of E60), not trained for this:** core 1e-3 (13 atoms), network tail + feedback: 0.0270 large / 0.0149 small steps, 2 of 16 small-step paths fail; without tail 0.0564 / 0.0453. Long single step 0.0220 / 0.0035. No short core reaches the long step on small steps.
+- **Hard spheres are clearly worse than amplitude supports on the ribbon at equal size** (force error of the optimum inside the support): sphere 5 Å (26 atoms per group) 0.560 against amplitude 3e-3 (25 atoms) 0.153; sphere 6 Å (34) 0.343 against 1e-3 (31) 0.067; sphere 7 Å (44) 0.231. With tail and feedback 0.183 against 0.063 at 25 atoms.
+- **The loss sits in the long groups:** energy error per orbital, 6 Å sphere: long groups (aspect over 3 or reach over 15 Å, 168 orbitals) 17.5 meV, compact ones (441) 0.20 meV; amplitude 1e-3: 1.39 and 1.41. Compact groups are BETTER off in spheres. Suggests a hybrid: spheres for compact groups, shaped supports for the few long ones. Not tested.
+- Orbitals stay centred in the spheres on average; the worst ones put 13 - 34 % of their weight in the outer 1 Å at 4 - 6 Å.
+- **Not expected:** the raw local equation for the tail is indefinite (the occupied space must be shifted up; 5 eV used); the network beats the local solve, so the local solve is not a ceiling; two shells add nothing.
+- **Possible cause of the long groups in the engine, to check:** `group()` applied to 5 Å spheres left scattered groups with orbitals up to 45 Å from the group centre.
+- **Missing:** spheres on the stack, several rows and sets, stage 1 for part of the paths; converged rows used at most 80 iterations.
+- **For training (proposal):** one kernel gives the tail on the shell AND the core update that sees H T - S T A; loss on forces and charges of Q + T against exact over several consecutive geometries; cores 1e-3 and 1e-4, ribbons included.
+
+### E70. Rebuild through spatial cells (2026-12-28, interim)
+- **Why:** the GPU rebuild of E68 searches atom neighbours over all pairs and keeps sets as dense bit matrices (user: use spatial partitioning as in the grid projector, `pyBall/OCL/Grid.py` `build_tasks_gpu`).
+- **State:** `rebuild=gpu_cells` in `lmo_bench` (`lmo_cells.rs`, `omm_cells.cl`); cells of 3.38 Å built on the host, searches through the cells around each owner, sets as bits over the group's own neighbourhood, prefix sums on the GPU (3 host waits instead of 20). The default stays the dense route of E68.
+- **Checked only at 762 atoms** (lists equal to the host's). **No gain shown yet:** 762 atoms 3.5 -> 3.2 ms; at 10 234 atoms 16 - 23 ms for both, the spread is larger than the difference. Neighbour search 46 -> 6 µs and transposed tables 327 -> 57 µs at 762 atoms, but pairs of groups 282 -> 529 µs.
+- **Upper limit of what cells can give at 10 234 atoms:** the dense steps are about 2.3 ms of 16.5; writing the terms 2.9, tolerance test of pairs 2.8, boundary residual 1.9.
 
 ### Correction: relation to the earlier shadow method
 - The [report of 2026-12-23](../../reports/2026-12-23_shadow_md_carried_orbitals_gpu.md) already had ONE correction per geometry without SCC, and already used a bond-flow charge kernel `(1 + b L γ)⁻¹`. The bond model of E24 is therefore not new in this project.
