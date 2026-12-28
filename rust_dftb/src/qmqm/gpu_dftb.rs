@@ -258,16 +258,17 @@ impl GpuDftb {
         let tmpl = FragmentTemplate::new(&sk, species.clone(), coords[..n_atoms].to_vec())?;
         let n = tmpl.n_orbs;
         let n_el = tmpl.q0.iter().sum::<f64>();
-        let n_occ = (n_el / 2.0).round() as usize;
+        let n_occ = n_el.round() as usize / 2;
+        let n_odd = n_el.round() as usize % 2; // neutral radical: see set_net_charge
         if n_occ == 0 || n_occ > n {
             return Err(DftbError::InvalidInput(format!(
                 "GpuDftb: n_occ={n_occ} invalid for N={n} n_el={n_el}"
             )));
         }
-        if (n_el - 2.0 * n_occ as f64).abs() > 1e-6 {
+        if (n_el - (2 * n_occ + n_odd) as f64).abs() > 1e-6 {
             return Err(DftbError::InvalidInput(format!(
-                "GpuDftb: odd or charged electron count n_el={n_el} (2*n_occ={}); closed-shell even only",
-                2.0 * n_occ as f64
+                "GpuDftb: non-integer electron count n_el={n_el} (2*n_occ+odd={})",
+                2 * n_occ + n_odd
             )));
         }
         let gamma_tbl = GammaTable::from_sk_data(&sk, &species)?;
@@ -847,6 +848,7 @@ impl GpuDftb {
             .map_err(|e| DftbError::InvalidInput(format!("GpuDftb bind_rep_energy_coords: {e}")))?;
         eng.assemble()
             .map_err(|e| DftbError::InvalidInput(format!("GpuDftb initial assemble: {e}")))?;
+        eng.plan.n_odd = n_odd;
         eng.plan
             .set_geometry(&mut eng.rt, &eng.buf_s)
             .map_err(|e| {
@@ -2015,6 +2017,22 @@ impl GpuDftb {
             "[GpuDftb] Fermi smearing kT={kt} Ha{}",
             if kt > 0.0 { "" } else { " (integer occ)" }
         );
+    }
+
+    /// Total charge of every replica in |e| (+1 = one electron removed). Call before `scc`.
+    /// Odd electron count = spin-restricted with a half-filled frontier level (as Fortran dftb+ without
+    /// SpinPolarisation); it needs `set_smearing(kT>0)`. No spin-polarization energy.
+    pub fn set_net_charge(&mut self, charge: i32) -> Result<()> {
+        let n_el = self.q0[..self.n_atoms].iter().map(|&q| q as f64).sum::<f64>() - charge as f64;
+        let ne = n_el.round();
+        if (n_el - ne).abs() > 1e-4 || ne < 2.0 || ne > 2.0 * self.n as f64 {
+            return Err(DftbError::InvalidInput(format!("set_net_charge({charge}): n_el={n_el} invalid for N={}", self.n)));
+        }
+        self.n_occ = ne as usize / 2;
+        self.plan.n_odd = ne as usize % 2;
+        self.state_fresh = false;
+        eprintln!("[GpuDftb] net charge {charge} n_el={ne} n_occ={} odd={}", self.n_occ, self.plan.n_odd);
+        Ok(())
     }
 
     /// Pin atoms (template indices, applied to every replica) for

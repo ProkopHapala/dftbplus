@@ -3189,6 +3189,14 @@ fn rhai_gpu_smearing(name: &str, kT: f64) {
     });
 }
 
+/// gpu_charge(name, q) — total charge in |e| of every replica (+1 = electron removed); odd counts need gpu_smearing.
+fn rhai_gpu_charge(name: &str, charge: INT) {
+    with_gpu(|g| {
+        let h = g.get_mut(name).unwrap_or_else(|| panic!("gpu_charge '{name}': no engine"));
+        h.eng.set_net_charge(charge as i32).unwrap_or_else(|e| panic!("gpu_charge '{name}': {e}"));
+    });
+}
+
 /// gpu_freeze_atoms(name, [i0,i1,...]) — pin template atoms for ALL
 /// replicas (constrained scans: the transferred proton etc.). Forces,
 /// velocities, and the per-replica convergence test ignore them.
@@ -4178,6 +4186,7 @@ fn main() {
     engine.register_fn("gpu_cdft_set_lam", rhai_gpu_cdft_set_lam);
     engine.register_fn("gpu_cdft_energies", rhai_gpu_cdft_energies);
     engine.register_fn("gpu_smearing", rhai_gpu_smearing);
+    engine.register_fn("gpu_charge", rhai_gpu_charge);
     engine.register_fn("gpu_n_batch", rhai_gpu_n_batch);
     engine.register_fn("gpu_n_orbs", rhai_gpu_n_orbs);
     engine.register_fn("gpu_n_atoms", rhai_gpu_n_atoms);

@@ -1361,7 +1361,7 @@ __kernel void select_occupation_batched(
 // fermi_occ_batched   (W5)
 //
 // Device-side Fermi level + occupation weights: per replica solves
-//   Σ_k f_k(μ) = n_occ,  f_k = 1/(1+exp((ε_k−μ)/kT))
+//   Σ_k f_k(μ) = n_el/2,  f_k = 1/(1+exp((ε_k−μ)/kT))   (n_el odd → half-filled frontier level)
 // by bracketed bisection on eig_diag (unsorted Jacobi output is fine —
 // the sum is order-independent), then writes occ_w[k]=f_k and mu[sid].
 // Replaces the per-iteration eig readback + host bisection + occ_w upload.
@@ -1374,7 +1374,7 @@ __kernel void select_occupation_batched(
 __kernel void fermi_occ_batched(
     const int n,
     const int batch,
-    const int n_occ,
+    const int n_el,
     const float kT,
     __global const float* eig_diag,
     __global float* occ_w,
@@ -1423,7 +1423,7 @@ __kernel void fermi_occ_batched(
     barrier(CLK_LOCAL_MEM_FENCE);
 
     // bisection: s(μ) decreasing in −μ... s(μ)=Σf is INCREASING in μ:
-    // s>n_occ → μ too high → hi=mid; else lo=mid.
+    // s>n_el/2 → μ too high → hi=mid; else lo=mid.
     for (int it = 0; it < 40; ++it) {
         const double mid = 0.5 * (lohi[0] + lohi[1]);
         double s = 0.0;
@@ -1438,7 +1438,7 @@ __kernel void fermi_occ_batched(
             barrier(CLK_LOCAL_MEM_FENCE);
         }
         if (lid == 0) {
-            if (red[0] > (double)n_occ) { lohi[1] = mid; } else { lohi[0] = mid; }
+            if (red[0] > 0.5 * (double)n_el) { lohi[1] = mid; } else { lohi[0] = mid; }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
