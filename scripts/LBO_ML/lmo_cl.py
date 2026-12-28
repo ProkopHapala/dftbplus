@@ -99,7 +99,7 @@ class LMO(OneStep):
             if nl.min() < 0.1: raise ValueError(f"{m['name']}: Lewis orbital {nl.argmin()} is empty (norm {nl.min():.1e}), atoms {sn.home[nl.argmin()]}: wrong Lewis structure")
             C0 = sn.lewis / np.sqrt(nl); keep = np.minimum(d0[:, sn.home[:, 0]], d0[:, sn.home[:, 1]]) < self.RSTART      # Lewis orbitals, no diagonalization; supports grow in cold_start()
         for k in (0, 1): keep[sn.home[:, k], np.arange(sn.m)] = True
-        self.keep, self.Cstart = keep, C0; theta = np.load(f'{ROOT}/theta_1e-04.npy', allow_pickle=True).item(); super().__init__(ctx, q, sn, C0, keep, theta, tol, mats=mat, extra=ex, opts=('-DDFAC=1.0f', f'-DPUSH={push[0]:.3f}f', f'-DDEAD={push[1]:.4f}f', f'-DSTEP={step:.3f}f')); old = self.b; self.b = {**G, **{k: v for k, v in old.items() if k not in ('H0', 'S', 'gam', 'row', 'col')}}
+        self.keep, self.Cstart = keep, C0; theta = np.load(f'{ROOT}/' + os.environ.get('LMO_THETA', 'theta_1e-04.npy'), allow_pickle=True).item(); super().__init__(ctx, q, sn, C0, keep, theta, tol, mats=mat, extra=ex, opts=('-DDFAC=1.0f', f'-DPUSH={push[0]:.3f}f', f'-DDEAD={push[1]:.4f}f', f'-DSTEP={step:.3f}f')); old = self.b; self.b = {**G, **{k: v for k, v in old.items() if k not in ('H0', 'S', 'gam', 'row', 'col')}}
         self.b.update(hist=Fz(5 * self.nx, 16), eg=Fz(self.G, 4), sh=Fz(self.G, 4), M=Fz(self.nx, 8), B=Fz(self.no, 16), Rm=Fz(self.nx, 16), Lm=Fz(self.nx, 16), nq=Fz(N), qs=Fz(N), dv=Fz(N), qh=Fz(5, N), Gp=Fz(self.nx, 16), Cref=Fz(self.nx, 16), dm=R(np.ones((self.nx, 4), f4))); self.k = {}; self.prof = None; self.bytes = sum(v.size for v in self.b.values()); self.restart(xs[0])
 
     def lists(self, xs):

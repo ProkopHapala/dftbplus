@@ -1,0 +1,3 @@
+"""Purpose of every kernel of the engine, for timing tables (same groups as scale_profile.py, plus the coarse change of lmo_two.py)."""
+GROUP = {'coarse change': ('two_',), 'H and S': ('hs_',), 'gamma, Coulomb potential': ('ol_gamma', 'os_potential', 'ol_charge_next'), 'forces, repulsion': ('force_gather', 'rep_eval'), 'products H C, S C': ('ol_apply2', 'os_apply', 'os_atom_order'), 'small matrices, residual, density': ('os_residual', 'os_project', 'os_multiply', 'os_lin', 'os_right', 'os_density', 'os_charge', 'ol_project'), 'network': ('ol_atoms', 'ol_pair', 'ol_couple', 'ol_orbitals', 'ol_groups', 'ol_apply'), 'H + potential': ('os_hamiltonian',)}
+def purpose(n): return next((g for g, p in GROUP.items() if n.startswith(p)), 'push, mixing, history')

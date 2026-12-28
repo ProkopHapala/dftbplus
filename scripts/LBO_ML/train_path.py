@@ -72,10 +72,10 @@ def stacked_pool(eps, n=60, seed=4, lo=6, hi=15, extra=()):
 
 class Paths:
     """Fixed set of paths with exact electrons at every geometry."""
-    def __init__(self, pool, P, G, B, seed):
+    def __init__(self, pool, P, G, B, seed, all_rough=False):
         s8 = D.SKTables(dev, f8); gen = torch.Generator(dev).manual_seed(seed); self.L = []; t0 = time.time()
         for p in range(P):
-            rough = p % 4 == 3; i, X, d = paths(pool, B, G, gen, rough); ref = []; good = torch.ones(B, device=dev, dtype=torch.bool); no = int(pool.occ[i].sum(1).max())
+            rough = all_rough or p % 4 == 3; i, X, d = paths(pool, B, G, gen, rough); ref = []; good = torch.ones(B, device=dev, dtype=torch.bool); no = int(pool.occ[i].sum(1).max())
             qs = []
             for k in range(G): b = D.Batch(s8, pool.z[i], X[k]); Cx, E = b.exact(tol=1e-5, dq=None if k == 0 else torch.nan_to_num(qs[-1] if rough or k == 1 else 2 * qs[-1] - qs[-2])); qs.append(b.dq); good &= (b.gap > 0.5) & torch.isfinite(E); ref.append((torch.nan_to_num(Cx).to(f4), b.dq.to(f4)))
             self.L.append(dict(i=i, X=X.to(f4), ref=ref, good=good, rough=rough, d=d, no=no, C0=pool.C[i][..., :no], mask=pool.mask[i][..., :no], occ=pool.occ[i][:, :no], z=pool.z[i], r0=pool.r[i], nat=(pool.z[i] >= 0).sum(1)))
@@ -98,8 +98,9 @@ class Walker:
         P = self.P; b = self.b; C = self.s.C[0].detach(); n = self.s.q[0].detach(); H, v = b.hscc(n); b.owner = None
         if self.U is None: self.U = torch.randn(C.shape, device=dev, generator=self.gen) * P['mask']; k = 12
         self.U = torch.where(torch.isfinite(self.U).flatten(1).all(1)[:, None, None], self.U, P['mask']); g, self.U = overshoot(b, C, H, v, n, P['mask'], P['occ'], net, self.U, k); return g
+    def batch(self): return D.Batch(self.sk, self.P['z'], self.P['X'][self.k])
     def advance(self, net):
-        P = self.P; self.k += 1; b = self.b = D.Batch(self.sk, P['z'], P['X'][self.k]); C, SC, r, q = step(self.s, b, P['r0'], P['mask'], P['occ'], net, not P['rough']); e = errors(b, C, r, q, *P['ref'][self.k], P['nat']); R = r.detach().abs().amax((1, 2)); bad = ~(torch.isfinite(R) & torch.isfinite(e[0]) & torch.isfinite(e[1])); return e, R, bad
+        P = self.P; self.k += 1; b = self.b = self.batch(); C, SC, r, q = step(self.s, b, P['r0'], P['mask'], P['occ'], net, not P['rough']); e = errors(b, C, r, q, *P['ref'][self.k], P['nat']); R = r.detach().abs().amax((1, 2)); bad = ~(torch.isfinite(R) & torch.isfinite(e[0]) & torch.isfinite(e[1])); return e, R, bad
     def repair(self, bad):
         """Samples that failed go back to exact charges and the start orbitals turned to the present geometry; without history."""
         P, s = self.P, self.s; C = L.rotate(P['C0'], L.local_rotation_fast(P['X'][0], s.x, P['z'] >= 0, P['r0'])); w = bad[:, None, None]; s.C = [torch.where(w, C, c) for c in s.C]; s.q = [torch.where(bad[:, None], P['ref'][self.k][1], q) for q in s.q]

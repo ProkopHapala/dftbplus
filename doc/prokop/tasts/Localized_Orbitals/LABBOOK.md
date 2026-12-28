@@ -96,6 +96,21 @@ Test set since E11: 40 cases = 10 molecules and 4 larger systems, each with nois
 | E47 | Does a real relaxation work with one electronic step? | yes: as many geometries as exact electrons, same minimum, atoms moved up to 1.3 Å | lists and supports not rebuilt yet (done in E48) |
 | E48 | Can lists and supports follow the atoms? | yes: 203 atoms converge in 536 geometries (moves of 4.8 Å), 788 atoms in 39 | found and cured a charge instability at small gaps |
 | E49 | Can we start without diagonalization? | yes: Lewis orbitals + 10 steps, 158 of 158 valid molecules, 812 atoms in 1.3 s (diagonalization 24-28 s) | the network was not trained for this |
+| E54 | Does one kernel serve mio, 3ob and GFN2? | yes; trained on mio + GFN2 it is as good on 3ob, never seen, as the kernel trained on it | one seed; forces for DFTB only |
+| E55 | Can the error of small supports be corrected? | yes: one correction in a 3 Å shell, not carried on: energy error 4.5× smaller, force error 30 % smaller | not trained yet (done in E57), cost not measured |
+| E56 | More training or a bigger model? | neither: 3x longer, 4x wider gain nothing or 3 %; a quarter of the data costs about 10 % | one step is the suspected limit, not tested |
+| E57 | Does training for the tails help? Long mixed training? | tails: yes, energy error 28 %, force error 19 % smaller on small steps; longer mixed training: no clear gain | large steps improve less; DFT large steps fail on the worst paths |
+| E58 | Does the learned step work inside pyscf? | yes, 7 of 7 molecules relax with PBE (width 32), one full SCF each; not better than shadow | needs up to 2.4x more geometries; width 64 failed on formaldehyde |
+| E59 | Can products between two orbital tails be dropped? | yes in the overlap and CᵀHC, if the carried tails are pulled more strongly to the start orbitals; not in the projection SC A | saves 25-35 % of these products; the force needs the full overlap; engine not timed |
+| E60 | Carry a short AND a long orbital, both valid? | yes: the short one as a coarse first step cuts the large-step force error by 30 % at equal products, without training | small steps get 25-55 % worse; twice as many kernel launches, not timed |
+| E61 | Does training for the two levels help? | yes, 3 min each: large-step force error 2.4x below the trained single step at equal products, small steps equal; also on 3ob and GFN2, never trained on | PBE gets worse on small steps; not timed |
+| E62 | Is the two-level step faster in the OpenCL engine? | no: 1.35-1.55x the time of a single step. Force error 30-70 % lower on large steps; two full steps are equally fast and better for compact molecules | gaps below 0.3 eV not usable; no relaxation tested |
+| E63 | Does the Rust engine reach 10 000 atoms, and was the Python harness hiding the cost? | yes: 10 234 atoms in 44 ms per geometry, 2.6 GB GPU memory; no: device times agree | stacks end in NaN after a Lewis start with substitute weights; shadow only about 3x slower at 762 atoms |
+| E64 | Are the orbital-pair kernels slow because of lookups and too few threads? | partly; with term lists built once, more threads and aligned loads the pair kernels are 3 - 4.7x faster, a whole geometry 1.7 - 2.3x, forces equal to 1e-5 | on large ribbons block loads are the limit; only up to 812 atoms, Python harness |
+| E65 | Can the network, Coulomb and small kernels be made parallel too? | yes: with them one geometry is 3.1 - 4.7x faster than the old flow (203 atoms 1.22 -> 0.26 ms, 762 atoms 3.55 -> 1.14 ms device time), 28 launches instead of 46 | Python harness, up to 812 atoms; pair products now dominate and are limited by memory loads |
+| E66 | Does the gain of the term lists hold in the Rust engine at 10 000 atoms? | yes: 40.9 -> 17.9 ms at 10 234 atoms, 1.7 - 2.3x at all sizes; 33x faster than shadow at 2042 atoms; a rebuild 808 -> 200 - 270 ms | Coulomb is 30 % at 10 000 atoms; pair kernels are near the memory bandwidth; forces depend on the grouping at 0.01 eV/Å |
+| E67 | Do the network, Coulomb and other new kernels hold in Rust at 10 000 atoms? | yes: 11.7 ms at 10 234 atoms (old 39.9), 7.95 ms on the stack of 10 005; 45x faster than shadow at 2042 atoms; no O(N²) memory left | 85 % of the time is orbital products near the memory bandwidth; a rebuild costs 14 geometries and is not in these timings |
+| E68 | Can a rebuild of lists and supports cost about one geometry? | yes at 10 000 atoms: 156 -> 16.5 ms (1.3 geometries), all lists made on the GPU, equal to the host lists; 11 - 19 % of a geometry on paths with 0.04 Å steps | small systems: floor of 4 ms; cold start still on the host |
 
 ## 3. Entries
 
@@ -931,6 +946,258 @@ Electronic force error [eV/Å], one step per geometry, charge factor 0.4, mean o
 - Overshoot of the final network on large crystals is up to 1.92; above about 1.7 the five-frame history can become unstable (E45). 23 geometries went well, long paths are not tested. The penalty in the training sees only small crystals.
 
 Not tested: cold start from bond orbitals, relaxations, OpenCL / Rust (kernels contain the lengths of carbon), speed, crystals above 139 atoms, dangling bonds (open shell).
+
+### E53. Is a night of training worth it? Short tests for Si on the RTX 3090
+
+**Answer: no, not with the present loss and data.** At 30 atoms per orbital the training is finished after about 500 iterations (40 s).
+
+- **Pilot repeated** (PyTorch 2.10, new computer): 78 crystals, force errors as in E52. Rough path 0.011 - 0.013 (network), 0.022 - 0.029 (six numbers, charge factor 0.4).
+- **Limits** (`floors` in `train_sih.py`). *cut*: exact localized orbitals cut to the support. *rest*: the same after 40 steps at fixed geometry without pull. Not strict bounds: errors can cancel, and the resting point depends a little on the numbers used (0.0105 with `six`, 0.0113 with `q_six`).
+- **Training at eps 1e-4** (30 of 124 atoms per orbital in large crystals). `q_short` 1500 iterations, `q_long` 5000, `q_rough` 5000 with 8 more batches of rough paths (10 of 20 instead of 2 of 12), `q_six` six numbers on the same data as `q_rough`. `pilot` and `six` were trained at 1e-5.
+
+Force error [eV/Å], crystals of 97 - 139 atoms, eps 1e-4, geometric mean / worst:
+
+| | smooth, 5 paths | rough, 6 new paths (0.05 - 0.11 Å) |
+|---|---|---|
+| cut | 0.0154 / 0.0243 | 0.0084 / 0.0128 |
+| rest | 0.0113 / 0.0164 | 0.0076 / 0.0103 |
+| six numbers, trained at 1e-5 | 0.0111 / 0.0169 | 0.0177 / 0.0283 |
+| six numbers, `q_six` | 0.0129 / 0.0188 | 0.0237 / 0.0368 |
+| **network, trained at 1e-5 (`pilot`)** | **0.0091 / 0.0132** | **0.0152 / 0.0229** |
+| `q_short` | 0.0101 / 0.0157 | 0.0163 / 0.0236 |
+| `q_long` | 0.0101 / 0.0159 | 0.0186 / 0.0271 |
+| `q_rough` | 0.0112 / 0.0179 | 0.0224 / 0.0340 |
+
+- Smooth steps: at the limit of the supports. Only other supports or a correction for the cut tails can help.
+- Rough steps: twice the limit, but training at 1e-4 makes the forces WORSE, longer training and more rough data even more so. The density error in the loss does not change (0.0089, 0.0089, 0.0091).
+- Probable reason (not tested): the loss compares with the exact density, which the short supports cannot reach. The constant part from the cut tails hides the error of the step, and the training trades forces for density. To test: compare with the resting state inside the same supports, or add forces to the loss (S14 in `IDEAS.md`).
+- Speed: one training 73 ms per iteration (GTX 1650: 68), two at once 77 ms each. The time goes into Python and launches, not into the GPU. Two parallel runs therefore give almost twice the work; about 1.5 GB of main memory each. Three or more not tried.
+- Limits: one seed, one width, 6 rough and 5 smooth test paths, another program was using the GPU during part of the work.
+
+Commands (`SK_DIR` = pbc-0-3): `train_sih.py cut 1e-4`; `train_sih.py rough 1e-4`; `REFS=refs_1e-04.pt train_sih.py train 0 q_long it=5000` (`q_short` it=1500); `REFS=refs_1e-04_r.pt train_sih.py train 0 q_rough it=5000`, `... train 0 q_six base=1 a=0.01 it=1500`; `REFS=refs_1e-04.pt PARTS="small big rough" train_sih.py test q_six six pilot q_short q_long q_rough`.
+
+### E54. One kernel for mio, 3ob and GFN2 (2026-12-27, RTX 3090)
+- **Setup** (`molecules_rich.py`, `train_multi.py`). 445 training molecules (3-83 atoms), 44 unseen test molecules (26-122 atoms). One sign convention (3ob has s of C, N, O with the opposite sign), one energy zero per method (GFN2 +4.49 eV). GFN2 at fixed converged H. Loss: density + energy + force (the kernel trained on mio only: density + force). One seed each.
+- **Large steps, eps 1e-5, unseen molecules, geometric mean:**
+
+| Kernel, trained on | mio force [eV/Å] | 3ob force | GFN2 energy [meV/atom] |
+|---|---|---|---|
+| 14 numbers, all three | 0.100 | 0.084 | 0.25 |
+| mio | **0.022** | 0.035 | 0.14 |
+| GFN2 | 0.143, 3 paths failed | 0.101 | **0.067** |
+| mio + GFN2 (3ob NOT seen) | 0.030 | **0.027** | 0.083 |
+| mio + 3ob + GFN2 | 0.041 | **0.025** | 0.095 |
+| mio + 3ob + GFN2, no element, no distance | 0.057 | 0.047 | 0.18 |
+| many steps at a fixed geometry | 0.0014 | 0.0013 | 0.033 |
+
+- **Results.** (1) Transfer to the unseen 3ob works after training on mio + GFN2; 3ob is close to mio. (2) Training on GFN2 only does not transfer to mio. (3) H and S without element and distance are clearly worse. (4) The force in the loss halves the force error on large steps (0.040 -> 0.022, mio). (5) Large steps are 15-30x above the limit; saturation experiment in the night 2026-12-27.
+- Commands: `train_multi.py train b_mix mio,gfn2 it=4000 E=1 F=1`; `train b_all mio,3ob,gfn2 it=6000 E=1 F=1`; `free=1` for the kernel without element and distance; `train_multi.py test mio b_all b_mix ...`.
+
+### E55. Small supports completed by one correction outside (2026-12-27)
+- **Question (user).** Can the error of short orbitals be compensated, and can they be related to the true ones? **Yes:** the residual is also known on atoms OUTSIDE the support; to first order the missing tail is - M Res there.
+- **Method** (`tails` in `train_multi.py`). After the normal step one correction in the shell of atoms within 3 Å of the support (1.66x more blocks) and one push, used for density, energy and forces only. The carried orbitals stay short: no fill-in.
+- **mio, eps 1e-4, unseen molecules, energy [meV/atom] / force [eV/Å]:**
+
+| | small steps, one step | large steps, one step | converged in the small support |
+|---|---|---|---|
+| short orbitals | 0.316 / 0.0100 | 0.475 / 0.0274 | 0.265 / 0.0070 |
+| + shell of 3 Å, 14 numbers | 0.075 / 0.0069 | 0.199 / 0.0244 | 0.059 / 0.0049 |
+| + all atoms, 14 numbers | 0.057 / 0.0067 | 0.172 / 0.0242 | 0.043 / 0.0047 |
+
+- The kernel was not trained for this; the 14 numbers do as well. For large steps the error of the step dominates, not the support.
+- **Not measured:** the time in the OpenCL engine; density and projections grow with the shell. Training with `tail=1` in the night 2026-12-27.
+
+### E56. Saturation: more training or a bigger model? (night 2026-12-27/28)
+- **Setup.** mio only, loss density + force, no tails in training. 16 unseen paths per column; the last column uses 42 training paths (every 4th batch). Force error [eV/Å], geometric mean, one step per geometry:
+
+| Width, iterations | large steps, 1e-5 | small steps, 1e-5 | large steps, 1e-4 | TRAINING paths, large, 1e-4 |
+|---|---|---|---|---|
+| 32, 800 | 0.0271 | 0.0038 | 0.0342 | 0.0258 |
+| 32, 2500 | 0.0219 | 0.0035 | 0.0287 | 0.0215 |
+| 32, 2500, second seed | 0.0222 | 0.0035 | 0.0292 | - |
+| 32, 8000 | 0.0251 | 0.0032 | 0.0309 | 0.0246 |
+| 64, 2500 | 0.0224 | 0.0037 | 0.0294 | 0.0221 |
+| 64, 8000 | 0.0243 | 0.0037 | 0.0310 | 0.0235 |
+| 128, 2500 | 0.0212 | 0.0034 | 0.0279 | 0.0210 |
+| 32, 2500, quarter of the data | 0.0240 | 0.0036 | 0.0309 | 0.0232 |
+| converged in the support | 0.0010 | 0.0010 | 0.0060 | 0.0035 |
+
+- **Saturated after about 2500 iterations at width 32.** Longer training does not help large steps even on the training paths, so it is not overfitting. Four times the width gains 3 %. Large steps stay about 20x above the limit.
+- **Probable reason (not tested):** what ONE local linear step on one residual can do. Test: two steps, or a kernel with neighbour information.
+- Limits: one seed, except the second row pair; the two seeds differ by 1 %.
+
+### E57. Training for the tails, long mixed training, DFT (night 2026-12-27/28)
+- **Tails in the loss** (`tail=1`, mio, evaluated with the shell of 3 Å), energy [meV/atom] / force [eV/Å]:
+
+| Trained | small, 1e-4 | large, 1e-4 | small, 1e-5 | large, 1e-5 |
+|---|---|---|---|---|
+| without tails, 2500 it | 0.072 / 0.0072 | 0.198 / 0.0259 | 0.0098 / 0.0029 | 0.099 / 0.0210 |
+| with tails, 2500 it | 0.052 / 0.0064 | 0.167 / 0.0244 | 0.0071 / 0.0026 | 0.091 / 0.0206 |
+| with tails, 8000 it | 0.052 / 0.0058 | 0.172 / 0.0241 | 0.0070 / 0.0023 | 0.097 / 0.0206 |
+
+- Without completion at eps 1e-4 the first network has 0.315 / 0.0099 on small steps: short orbitals + trained tails remove 6x of the energy error and 40 % of the force error.
+- **One kernel for mio, 3ob, GFN2** (loss density + energy + force), with tails, large steps, eps 1e-5:
+
+| | mio force | 3ob force | GFN2 energy |
+|---|---|---|---|
+| `b_all`, width 32, 6000 it, trained without tails | 0.041 | 0.025 | 0.055 |
+| `n_all_tail`, width 32, 12000 it | 0.039 | 0.021 | 0.047 |
+| `n_all_tail_64`, width 64, 16000 it | 0.022 | 0.032 | 0.050 |
+
+- The wider network is better on mio and worse on 3ob: the balance between methods moves, no clear gain. One seed each. On small steps the three are close (mio force 0.0026-0.0029).
+- **DFT, never trained on** (6 small molecules, fixed H, energy [meV/atom], eps 1e-5, `b_all` without tails, geometric mean / worst): PBE small steps 0.080 / 1.1, large 0.28 / 3.5; GPAW 0.090 / 1.3 and 0.30 / 3.7. Converged: PBE 0.034 / 0.55 and 0.014 / 0.025. The 12000 iterations did not help here (PBE large 0.30).
+- **wB97X is not a valid test yet:** the many-step reference itself fails on some paths (worst 15-70 meV/atom) and one path of `n_all_tail` diverged. Cause not known.
+- `rest` and `rest+tail` are computed with the FIRST network of the command; their values differ between tests for that reason. Compare a network only with a limit from the same network.
+
+### E58. The learned step inside pyscf (2026-12-28)
+- **Method** (`lmo_pyscf.py`). `ShadowScanner` of `~/git/pyscf`; the diagonalization is replaced by one learned step. PBE, gth-szv with ccECP, atoms displaced by 0.05 Å, BFGS to 0.03 eV/Å, at most 60 steps. The kernel never saw DFT. Geometries / Fock builds / exact largest force at the end:
+
+| | converged SCF | shadow | learned, width 32 | learned, width 64 |
+|---|---|---|---|---|
+| water | 9 / 50 / 0.015 | 10 / 21 / 0.021 | 17 / 28 / 0.038 | 34 / 51 / 0.041 |
+| methane | 11 / 58 / 0.026 | 12 / 20 / 0.024 | 13 / 21 / 0.023 | 13 / 21 / 0.025 |
+| methanol | 17 / 101 / 0.016 | 18 / 29 / 0.019 | 43 / 57 / 0.028 | 22 / 34 / 0.040 |
+| formaldehyde | 12 / 80 / 0.030 | 14 / 48 / 0.027 | 16 / 28 / 0.088 | 61 / 80 / 0.222, not converged |
+| ethanol | 20 / 122 / 0.028 | 25 / 36 / 0.022 | 24 / 35 / 0.027 | - |
+| formamide | 19 / 137 / 0.017 | 22 / 35 / 0.021 | 23 / 36 / 0.021 | - |
+| benzene | 21 / 140 / 0.014 | 21 / 35 / 0.013 | 21 / 34 / 0.022 | - |
+
+- **Works without any retraining,** same minimum within about 0.4 meV (width 32). On the three larger molecules it equals shadow; water, methanol and formaldehyde are worse. Small molecules with lone pairs are the weak point (reason not examined).
+- No gain in time, as expected: the Fock matrix and forces dominate.
+- GPAW: only the place for the step is known (`gpaw/OpenCL/orbital_step.py`, `iterate1`), nothing written.
+- Commands: `lmo_pyscf.py n_all_tail pbe O C CO C=O`; `... pbe CCO NC=O c1ccccc1`; `n_all_tail_64` for the last column.
+
+### E59. Core + tail orbitals: dropping tail-tail products (2026-12-28)
+- **Idea (user).** C = K + T: a short core and a tail; leave out the products tail x tail. How to carry two cutoffs to the next geometry? **Here: ONE carried orbital, core and tail are only regions of it.**
+- **Method** (`core_tail_test.py`, dense masked algebra, NO new training). Full support eps 1e-5 (26 atoms), core from a larger eps. The overlap of a tail with itself is kept (cheap). 16 paths per row, 26-122 atoms.
+- **What may be dropped** (16 geometries, core 1e-3 = 13 atoms, small steps, force error, full method 0.0037):
+
+| tail x tail dropped in | force [eV/Å] | |
+|---|---|---|
+| CᵀSC and CᵀHC | 0.0039 | fine |
+| also C R and HC R, that is all of the orthogonalization | 0.0039 | fine: second order, R is small |
+| also SC A (projection) | all 16 failed | first order: A between neighbours is several eV |
+
+- **Short tests mislead.** Over 150 geometries (path walked back and forth) the same method fails on 10 of 16 small-step paths; the full method never. Overlaps between tails are not seen and grow. Mostly from CᵀSC AND CᵀHC, each alone also fails. A complete step every 2nd geometry still fails on 3.
+- **Cure: stronger pull of the TAILS to the turned start orbitals** (core keeps 0.01). 150 geometries, all orthogonalization without tail-tail, force error [eV/Å] / failures:
+
+| Core, products left | pull | mio small | mio large | 3ob small | 3ob large |
+|---|---|---|---|---|---|
+| full support, 1.00 | 0.01 | 0.0035 / 0 | 0.0220 / 0 | 0.0035 / 0 | 0.0228 / 0 |
+| 13 atoms, 0.75 | 0.10 | 0.0039 / 0 | 0.0220 / 0 | 0.0040 / 0 | 0.0229 / 0 |
+| 11 atoms, 0.65 | 0.30 | 0.0048 / 0 | 0.0220 / 0 | 0.0051 / 0 | 0.0230 / 0 |
+| 8 atoms, 0.52 | 0.30 | 0.0073 / 2 | 0.0235 / 0 | - | - |
+| short orbitals only (13 atoms), 0.27 | 0.01 | 0.0453 / 0 | 0.0563 / 0 | - | - |
+
+- A second network (`a_F`) gives the same (0.0035 / 0 with pull 0.10). Carrying only the core and making the tail new each time is worse: 0.028 at core 1e-3.
+- **Limit of the gain:** a core with the share f of the atoms leaves 1 - (1 - f)² of the products: f = 0.5 leaves 0.75, f = 0.3 leaves 0.51.
+- **Forces need more:** the force uses the first-order inverse overlap. Without tail-tail there it is 0.015 instead of 0.006 (core 1e-3, small steps). So the last overlap must be complete, or corrected by a small kernel.
+- Limits: failed paths are not in the averages; the paths return to the start every 30 geometries, so the strong pull is not tested far from it; no ribbon; no engine time.
+- Commands: `core_tail_test.py t_tail_8000 mio 1e-3 full,push,pull10,pull30 long=150`; logs `core_tail_*.log`.
+
+### E60. Two carried orbitals: short Q as a coarse step for long C (2026-12-28)
+- **Idea (user).** Carry the short and the long orbital independently; both are valid, normalized solutions within their constraints. (In E59 K was only the part of C inside the core, NOT a normalized orbital. With a normalized Q, T = C - Q is also nonzero inside the core and orthogonal to Q to first order.)
+- **Method** (`core_tail_test.py`, variants `two_...`, no training). Per geometry: (1) complete step of Q inside the core; (2) the change of Q and of its charges against their extrapolation is added to C; (3) step of C with tail-tail dropped as in E59, tails pulled to the turned start orbitals (0.10). Both use the same network.
+- **150 geometries, energy [meV/atom] / force [eV/Å], no failed paths in this table:**
+
+| | products | mio large | mio small | 3ob large | 3ob small |
+|---|---|---|---|---|---|
+| one full step | 1.00 | 0.146 / 0.0220 | 0.038 / 0.0035 | 0.141 / 0.0228 | 0.037 / 0.0035 |
+| Q + C, core 13 atoms | 1.02 | 0.066 / 0.0156 | 0.053 / 0.0044 | 0.062 / 0.0149 | 0.052 / 0.0044 |
+| Q + C, core 11 atoms | 0.84 | 0.068 / 0.0157 | 0.059 / 0.0055 | 0.064 / 0.0152 | 0.060 / 0.0055 |
+| two full steps | 2.00 | 0.041 / 0.0119 | 0.025 / 0.0036 | - | - |
+
+- **The limit of E56 was the single step:** training and width gave at most 3 %, a second step gives 46 %, the cheap coarse step 30 %.
+- Overlap error on large steps halves (0.0087 -> 0.0041); the force with the first-order inverse improves 0.071 -> 0.026.
+- **Not good:** small steps get worse, extrapolation is already better there than the short orbital. Core of 8 atoms: up to 14 of 16 paths fail. T = C - Q used inside the products (`h`): fails, reason not examined.
+- Q alone does not hold the tails: without a pull on the tails 8 of 16 small-step paths still fail.
+- **Not counted in `products`:** H Q, S Q, charges and the network for Q; about twice as many kernel launches. The GPU is not filled, so the time may well rise. To be timed.
+- **For training:** the network was made for one step. Next: one kernel for the step of Q, one for C that sees the change of Q and the difference C - Q and decides how much of the coarse change to take (should cure the small steps).
+- Commands: `core_tail_test.py t_tail_8000 mio 1e-3,3e-3 full,full2,two_dts10 long=150`; logs `core_tail_two*.log`.
+
+### E61. Training the two-level step, 3 minutes per variant (2026-12-28)
+- **Setup** (`train_two.py`). All start from `t_tail_8000`, mio, eps 1e-5, loss density + force, 3 min each (530-1030 iterations), two runs at a time. Gate: decides how much of the change of Q (and of C - Q) goes into C; 1 = three numbers, 2 = small network. Tested on unseen molecules over 150 geometries. Force error [eV/Å] / failed paths of 16:
+
+| Variant | products | large | small | ribbons large | ribbons small |
+|---|---|---|---|---|---|
+| one step (control) | 1.00 | 0.0218 / 0 | 0.0030 / 0 | 0.0327 | 0.0035 |
+| two full steps (control) | 2.00 | 0.0089 / 0 | 0.0028 / 0 | 0.0178 | 0.0045 |
+| Q + C, core 11 atoms, one shared kernel | 0.84 | 0.0132 / 0 | 0.0042 / 1 | 0.0257 | 0.0077 |
+| own kernel for Q | 0.84 | 0.0103 / 0 | 0.0033 / 2 | 0.0181 | 0.0062 |
+| + gate 1 | 0.84 | 0.0107 / 0 | 0.0037 / 1 | 0.0180 | 0.0065 |
+| + gate 2 | 0.84 | 0.0102 / 0 | 0.0037 / 0 | 0.0172 | 0.0060 |
+| + gate 2, second seed | 0.84 | 0.0103 / 0 | 0.0038 / 0 | 0.0175 | 0.0061 |
+| **+ gate 2, core 13 atoms** | 1.02 | **0.0091 / 0** | **0.0030 / 0** | **0.0159** | 0.0036 |
+| + gate 2, core 8 atoms | 0.62 | 0.0145 / 0 | 0.0068 / 0 | 0.0247 | 0.0087 |
+| + gate 2, mio + GFN2 | 0.84 | 0.0115 / 0 | 0.0038 / 0 | 0.0195 | 0.0057 |
+
+- **It is the second level, not the extra training:** the single step with the same 3 min stays at 0.0218. The two-level step reaches two full steps at half the products.
+- Separate kernels matter (0.0132 -> 0.0103). The gate does not change the average; without the small network 1-2 paths fail (few paths, weak evidence).
+- The core of 8 atoms failed on up to 14 of 16 paths without training (E60), on none after it.
+- **Transfer, never trained on** (core 13 atoms, trained on mio only; large / small): 3ob force 0.0095 / 0.0030 (one step 0.0263 / 0.0033); GFN2 energy 0.061 / 0.046 meV/atom (0.131 / 0.045). mio + GFN2 kernel: GFN2 0.053 / 0.038.
+- **PBE does not follow** (6 small molecules): large 0.24 against 0.27, small 0.23 against 0.16 meV/atom; the mio + GFN2 kernel is worse, 0.37 / 0.43 with one failure. But the single step fails on 2 of 6. Two full steps 0.13 / 0.14.
+- Limits: ribbons only up to 122 atoms, 5 paths per row; the second seed changes only the order of the samples, not the start weights; time in the engine unknown (`products` = orbital-orbital operations only).
+- Commands: `train_two.py train <name> mio mode=two sep=1 gate=2 core=1e-3 min=3`; `train_two.py test mio <names>`; queue `debug/omm_local/night/two_lane.sh`; logs `two_*.log`.
+
+### E62. The two-level step in OpenCL: accuracy, time, shadow (2026-12-28)
+- **All tables, method and limits:** [report](../../reports/2026-12-28_two_level_localized_orbitals.md). Code `lmo_two.py`, `bench_two.py`. Only the main points here.
+- **Expected** from E61: accuracy of two full steps at about the time of one step. **Found:** 1.35-1.55x the time of one step for gaps of 1 eV and more. The half number of blocks does not help, because launches (80 against 46) and the pair list (hardly shorter for Q) set the time.
+- **Against two full steps:** same time for stacks, and two full steps are more accurate there (large steps, 203 atoms: 0.035 against 0.058 eV/Å). On ribbon 6x24 the two-level step is 11 % faster at nearly equal error.
+- **Two settings of the training were wrong for the engine:** the pull of C towards Q (`g2` = 0.1) is a steady error, now 0; tails need the shorter step (0.35). Found on ribbon 8x12 and 8x24, which have gaps of only 0.1-0.3 eV.
+- **The charge prediction after jumps hardly helps the trained network** (at most 10 % in force error, worse without it only on some systems) and costs 23-27 % of the time on large steps.
+- **Lean variants (Q uses the charges and H of C) do not work:** on stacks no better than a single step; lean 1 with core `1e-3` fails on small steps, also after a second training. The PyTorch test on small molecules did not show this.
+- **Withdrawn:** the 25-35 % saving from dropping tail-tail products (E59) counts operations in PyTorch, not time in the engine.
+- **Shadow on the same GPU and paths:** about equal up to 200 atoms (better on ribbon 6x12), slower at 378; stops with an error on 406 atoms (untuned presets).
+
+### E63. Rust engine up to 10 000 atoms; device time separated from the harness (2026-12-28)
+- **Tables and rules:** [`Performance_Plan.md`](Performance_Plan.md) sections 1, 2 and 6. Tools: `scripts/LBO_ML/kernel_profile.py`, `rust_dftb/src/bin/lmo_bench.rs` (built in a copy of HEAD; the working tree does not compile).
+- **Launch overhead is small:** empty kernel 3.1 µs; 46 launches under 0.2 ms. Python adds 0.2 - 0.5 ms per geometry. A statement that small systems are limited by the number of launches is withdrawn.
+- **Size:** ribbon 6xL 762 -> 10 234 atoms: 2.9 -> 44 ms per geometry; stack 812 -> 10 005 atoms: 2.4 -> 29 ms. Setup 6.4 s at 10 000 atoms.
+- **Not linear at the top:** the three projection kernels grow as N^1.5 - N^1.7 with linear work (position tables); Coulomb as N².
+- **Shadow, free GPU, same ribbon paths:** slower than the single step by 1.6x at 378 atoms, 4.0x at 762, 9.6x at 1530, 14.7x at 2042 (111 ms against 7.6 ms). Above that shadow does not fit: 6.4 GB of host memory at 2042 atoms, about 25 GB at 4000. Extrapolated with N^2.3: about 36x at 4000, 73x at 8000. Plots: `scripts/LBO_ML/plot_scaling.py`.
+- **Not good:** after a Lewis start stacks end in NaN after 20 - 230 geometries; `cold_only.pt` and `roll_800_J0_c0.2.pt` are missing on this machine, the cold start used the 14 numbers with a shortened step. Forces of Rust and Python differ by 0.002 - 0.005 eV/Å rms; against exact Rust is up to 2x worse on the ribbon (different start orbitals and supports).
+
+### E64. Term lists built once, aligned loads, parallel reduction (2026-12-28)
+- **Tables and findings:** [`Performance_Plan.md`](Performance_Plan.md) section 4. Code: `scripts/LBO_ML/lmo_terms.py` (`equal`, `accuracy`, `time`), `rust_dftb/src/methods/sparse/omm_terms.cl`. Existing kernels and engines are unchanged.
+- **Expected:** several times on the pair kernels, because they wait for memory. **Found:** 3 - 4.7x on them, 1.7 - 2.3x per geometry (203 atoms 1.22 -> 0.64 ms, ribbon 762 atoms 3.56 -> 1.63 ms device time).
+- **Not expected:** a quarter of the gain is only the aligned access (`vload4` on `float*` = four scalar loads). On large ribbons the limit is loading blocks, not threads.
+- **Checks:** forces new - old 1.2e-5 eV/Å rms (203 atoms), 2.2e-5 (378); error against diagonalization unchanged (0.004983 and 0.002886 eV/Å). Repeated independently: 378 atoms 2.63 -> 1.07 ms.
+- **Not tested:** soft push (PUSH != 1), jump steps and second steps (still old kernels), anything above 812 atoms.
+- Timings of all agents were disturbed at times by GPU jobs of another session; affected rounds are dropped by `lmo_terms.py time`.
+
+### E65. Network, Coulomb and small kernels (2026-12-28)
+- **Tables:** [`Performance_Plan.md`](Performance_Plan.md) section 4, second round. Code: `scripts/LBO_ML/lmo_net.py` (`equal`, `accuracy`, `time`), `rust_dftb/src/methods/sparse/omm_net.cl`.
+- **Found:** `ol_atoms` 130 -> 7 - 10 µs (one merged matrix, 32 work-items per atom); Coulomb loops 280 -> 25 µs at 812 atoms without the stored matrix gamma; 46 -> 28 launches. Whole geometry: 29 atoms 0.62 -> 0.16 ms, 203: 1.22 -> 0.26, 378: 2.48 -> 0.65, 762: 3.55 -> 1.14, 812 (stack): 2.20 -> 0.62.
+- **Checks, repeated independently:** forces new - old 4.6e-5 eV/Å rms at 203 atoms; error against diagonalization at 378 atoms 0.002889 against 0.002886.
+- **Did not help:** a fused shift kernel on ribbons, tiles of atoms in local memory for Coulomb (1.3 - 1.7 ms at 10 000 atoms), products with the stored gamma above 1000 atoms.
+- **Open:** jump step, rebuild, further steps and cold start still use the old kernels; not in Rust yet; nothing complete above 812 atoms.
+
+### E66. Term lists in the Rust engine, up to 10 234 atoms (2026-12-28)
+- **Tables:** [`Performance_Plan.md`](Performance_Plan.md) section 6, "Term lists in the Rust engine". Code: `rust_dftb/src/methods/sparse/lmo_lists.rs`, `omm_lists.cl`, changes in `lmo_engine.rs`, `lmo_topology.rs`, `omm_terms.cl`, `bin/lmo_bench.rs` (`flow=old|aligned|terms`; default old). Built and run only in a clean copy of HEAD, because the working tree does not compile.
+- **Expected:** the gain of E64 shrinks at 10 000 atoms because nothing fits in the cache. **Found:** it does not shrink: wall per geometry 40.9 -> 17.9 ms at 10 234 atoms (ribbon), 25.8 -> 14.4 ms at 10 005 (stack); 1.7 - 2.3x at all sizes. Projections 14.7 -> 2.7 ms.
+- **Against shadow** (measured sizes): 7.2x at 762 atoms, 19x at 1530, 33x at 2042.
+- **Rebuild** at 10 234 atoms: 808 -> 200 - 270 ms inside a path; lists built from sparse rows, terms counted and written on the GPU; no dense position table left in this flow.
+- **Coulomb** (four old N² loops) is now the largest part at 10 000 atoms: 5.8 of 19.3 ms.
+- **Pair kernels** gather about 8 GB of blocks per geometry in about 11 ms, close to the memory bandwidth of the card (my estimate from the term counts).
+- **Finding to follow up:** from 2042 atoms on, the cold start of the two flows chooses a few different groups, and forces near them differ by up to 0.009 eV/Å (ribbons) and 0.048 (stack of 10 005). The kernels agree to 1e-5 where the groups agree.
+- **Check of mine:** 3066 atoms repeated three times while a browser used 21 - 26 % of the GPU: old 10.4 - 10.5 ms, term lists 6.0 - 6.2 ms (the agent: 10.2 and 5.0). The gain depends on what else uses the card.
+- Pictures redrawn: `debug/omm_local/plots/scaling_total.png`, `scaling_terms_parts.png`, `scaling_setup.png`.
+
+### E67. All new kernels in the Rust engine (2026-12-28)
+- **Tables:** [`Performance_Plan.md`](Performance_Plan.md) section 6, "All new kernels in the Rust engine". Code: `Flow::Net` in `lmo_engine.rs`, `omm_net.cl`, `lmo_bench flow=net` (also `save=`, `start=` to give two flows the same state after the cold start).
+- **Expected** (my estimate in E66): about 13 ms at 10 234 atoms. **Found:** 11.7 ms (old 39.9, term lists 18.0); stack of 10 005 atoms 7.95 ms (old 27). Gain against old 2.4 - 3.4x, against shadow 10x at 762 atoms, 27x at 1530, 45x at 2042.
+- **Coulomb** 5.4 -> 0.62 ms at 10 234 atoms; the matrix gamma is not stored any more.
+- **Forces** equal to the term-list flow to 5e-5 eV/Å rms at every size when the supports are the same. This settles the question of E66: the larger differences there came from the grouping.
+- **Check of mine** (busier desktop): 10 234 atoms 44.3 / 20.5 / 13.4 ms, 3066 atoms 10.5 / 6.0 / 4.3 ms. Slower by 12 - 19 % in all flows, same ratios.
+- **Seen now:** a rebuild (160 ms at 10 234 atoms) equals 14 geometries, and the timed paths contain none. On a trajectory with a rebuild every 10 - 20 geometries it would cost as much as everything else.
+- Pictures: `debug/omm_local/plots/scaling_total.png`, `scaling_net_parts.png`, `scaling_setup.png`.
+
+### E68. Rebuilds of all lists on the GPU (2026-12-28)
+- **Details:** [`Performance_Plan.md`](Performance_Plan.md) section 6, "Rebuilds on the GPU". Code: `rust_dftb/src/methods/sparse/lmo_rebuild.rs`, `omm_rebuild.cl`; `lmo_bench rebuild=gpu|host rebuild_stats=1 check=1`.
+- **Expected:** little changes between rebuilds, so patch the lists. **Found:** about 1 % of the entries change but in nearly every row, so everything is made anew on the GPU instead.
+- **Result:** one rebuild at 10 234 atoms 156 -> 16.5 ms (1.3 geometries). On a path with 0.04 Å steps (a rebuild every 10 - 14 geometries) the amortized cost falls from about 100 % to 11 % of a geometry (stack 10 005: 18 - 19 %).
+- **Check of mine:** 10 234 atoms, geometry with a rebuild 30.3 ms (GPU) against 188.7 ms (host); at 3066 atoms six rebuilds equal to the host rebuild in all 34 arrays and 19 - 21 million terms.
+- **Open:** cold start on the host; small systems keep a floor of about 4 ms per rebuild; stack 10 005 rests on 2 rebuilds (NaN at geometry 26, known problem).
 
 ### Correction: relation to the earlier shadow method
 - The [report of 2026-12-23](../../reports/2026-12-23_shadow_md_carried_orbitals_gpu.md) already had ONE correction per geometry without SCC, and already used a bond-flow charge kernel `(1 + b L γ)⁻¹`. The bond model of E24 is therefore not new in this project.

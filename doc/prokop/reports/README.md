@@ -74,3 +74,6 @@ overcome, and open issues. Chronological order.
 - **2026-12-24_newton_step_in_gpaw_lessons.md** — one-pass Newton orbitals used as SCF eigensolver in GPAW:
   ageing frame, missing commutator (second-order error of `refine_once` with finite eta), level crossings; negative
   result: the commutator does not make in-step rotation stable in shadow MD, keep `shadow_refresh`.
+- **2026-12-28_two_level_localized_orbitals.md** — **localized orbitals with a learned step, explained from the beginning, and the two-level
+  step** (short orbitals Q as a coarse step for long orbitals C). OpenCL on RTX 3090: large-step force error 30-70 % lower than with a single
+  step, time per geometry 1.35-1.55x; two full steps are as fast and more accurate for compact molecules. Comparison with shadow, limits, commands.

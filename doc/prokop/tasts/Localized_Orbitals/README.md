@@ -4,6 +4,9 @@ Status (2026-12-25): **Stage 0 measured**, see [`Stage0_Results.md`](Stage0_Resu
 
 Goal: relax the geometry of gapped molecules by minimizing the DFTB energy directly over occupied localized orbitals. No diagonalization and no separate SCC loop. A machine-learned step comes later.
 
+- **[`Big_Picture.md`](Big_Picture.md): what does the work, where the time goes, why about 2x against shadow. Read before planning.**
+- **[Report 2026-12-28](../../reports/2026-12-28_two_level_localized_orbitals.md): the method explained from the beginning, the two-level step, benchmarks on the RTX 3090.**
+- **[`Performance_Plan.md`](Performance_Plan.md): measurement rules, where the device time goes, kernel design with term lists, batches, large systems; current work.**
 - **[`LABBOOK.md`](LABBOOK.md): every experiment, hypothesis, result and withdrawn conclusion. Start here.**
 - **[`Review_Brief_4.md`](Review_Brief_4.md): short summary for an outside reviewer (E35–E45), with questions and a reading list.**
 - **[`IDEAS.md`](IDEAS.md): ranked ideas for a better first step and a faster code.**
@@ -12,6 +15,7 @@ Goal: relax the geometry of gapped molecules by minimizing the DFTB energy direc
 - **[`Transferable_LCAO_Design.md`](Transferable_LCAO_Design.md): future direction**, one learned kernel for many LCAO methods (DFTB sets, xTB, DFT).
 - [`Solver_Design.md`](Solver_Design.md): equations, data layout, every existing kernel and function we reuse, and what is missing.
 - **[`Training_Plan_RTX3090.md`](Training_Plan_RTX3090.md): what to train next on the RTX 3090 (silicon nanocrystals), with setup and commands.**
+- [`Training_Plan_Nights.md`](Training_Plan_Nights.md): plan for several nights on the RTX 3090: Si, large hydrocarbons, ribbons, xTB; parallel runs.
 - [`Rust_Engine_Design.md`](Rust_Engine_Design.md): plan and status of the Rust engine for the one-step method.
 - [`Stage2_ML_Results.md`](Stage2_ML_Results.md): soft modes, turning the orbitals, first PyTorch training.
 - [`Playground_Inventory.md`](Playground_Inventory.md): what we can use from NumericalMathPlayground.

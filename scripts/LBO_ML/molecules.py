@@ -28,10 +28,17 @@ class _M:   # what lmo_relax.lewis_orbitals needs
 
 def build(job):
     name, fam, smi = job
-    from openbabel import pybel, openbabel; import lmo_relax as LR
+    from openbabel import pybel, openbabel
     openbabel.obErrorLog.SetOutputLevel(0); el = {1: 'H', 6: 'C', 7: 'N', 8: 'O'}
     try:
-        p = pybel.readstring('smi', smi); p.make3D(forcefield='mmff94', steps=250); p.localopt(forcefield='mmff94', steps=250); sym = [el[a.atomicnum] for a in p.atoms]; x = np.array([a.coords for a in p.atoms])
+        p = pybel.readstring('smi', smi); p.make3D(forcefield='mmff94', steps=250); p.localopt(forcefield='mmff94', steps=250); sym = [el[a.atomicnum] for a in p.atoms]; x = np.array([a.coords for a in p.atoms]); return record(name, fam, smi, sym, x)
+    except Exception as e: return name, None, repr(e)[:90]
+
+
+def record(name, fam, smi, sym, x):
+    """Lewis orbitals for given atoms: (name, molecule or None, reason)."""
+    import lmo_relax as LR
+    try:
         r = np.linalg.norm(x[:, None] - x[None], axis=-1) + 9 * np.eye(len(x)); M = _M(sym)
         if r.min() < 0.9: return name, None, f'atoms at {r.min():.2f} Å'
         c, typ, cen = LR.lewis_orbitals(M, x); full = np.zeros((4 * M.N, M.m))

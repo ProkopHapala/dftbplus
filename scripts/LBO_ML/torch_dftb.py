@@ -89,7 +89,7 @@ class Batch:
         """Self-consistent occupied eigenvectors (padded columns = 0), energy. Only for tests and starting states."""
         m = int(self.nocc.max()); occ = (torch.arange(m, device=self.x.device)[None] < self.nocc[:, None]).to(self.x.dtype)[:, None]; L = torch.linalg.cholesky(self.S); Li = torch.linalg.inv(L); dq = torch.zeros_like(self.q0) if dq is None else dq; hd, hr = [], []
         for it in range(iters):
-            F = Li @ self.hscc(dq)[0] @ Li.mT; e, U = (q.to(F.device) for q in torch.linalg.eigh(F.cpu())) if self.B == 1 else torch.linalg.eigh(F); C = (Li.mT @ U)[:, :, :m] * occ; r = self.atoms(2 * (C * (self.S @ C)).sum(-1)) - self.q0 - dq
+            F = Li @ self.hscc(dq)[0] @ Li.mT; e, U = (q.to(F.device) for q in torch.linalg.eigh(F.cpu())); C = (Li.mT @ U)[:, :, :m] * occ; r = self.atoms(2 * (C * (self.S @ C)).sum(-1)) - self.q0 - dq
             if r.abs().max() < tol: break
             hd.append(dq); hr.append(r); hd, hr = hd[-6:], hr[-6:]; dq = dq + 0.3 * r
             if len(hr) > 1:
