@@ -396,6 +396,8 @@ pub struct GpuSccPlan {
 
     // n_occ for the occupation kernel (set once per solve, not per iteration)
     n_occ: usize,
+    /// 1 → one electron more than 2*n_occ (spin-restricted, half-filled level; needs kT>0). Set by GpuDftb::set_net_charge.
+    pub n_odd: usize,
     /// Fermi smearing kT (Hartree). 0 → integer occupation (default).
     /// >0 → per-orbital weights occ_w = f(ε,μ,kT), μ solved on device in
     /// the Jacobi tail (R5); `RUST_DFTB_FERMI_REF=1` reverts to the W5
@@ -1848,6 +1850,7 @@ impl GpuSccPlan {
             k_dot_q0,
             matmul_buf_base,
             n_occ: 0,
+            n_odd: 0,
             kT: 0.0,
             fermi_ref: std::env::var("RUST_DFTB_FERMI_REF").ok().as_deref() == Some("1"),
             occ_w_host: vec![0.0; batch * n],
@@ -1920,6 +1923,10 @@ impl GpuSccPlan {
     /// (scc_mix top / scc_step* wrappers / finalize), never per iteration.
     /// Reads `self.kT`, so it must run AFTER smearing is set.
     pub fn bind_solve_params(&mut self, n_occ: usize) -> Result<()> {
+        if self.n_odd != 0 && (self.kT <= 0.0 || self.purify.is_some()) {
+            return Err(DftbError::InvalidInput(format!("odd electron count needs Fermi smearing (kT={}) and an eigensolver, not purification (purify={})", self.kT, self.purify.is_some())));
+        }
+        let n_el = (2 * n_occ + self.n_odd) as i32;
         let use_w = (self.kT > 0.0) as i32;
         let n_den = if self.kT > 0.0 {
             self.n as i32
@@ -1934,7 +1941,7 @@ impl GpuSccPlan {
             .set_arg(1u32, n_occ as i32)
             .map_err(map_ocl_err)?;
         self.k_fermi_occ
-            .set_arg(2u32, n_occ as i32)
+            .set_arg(2u32, n_el)
             .map_err(map_ocl_err)?;
         self.k_fermi_occ
             .set_arg(3u32, self.kT)
@@ -1955,12 +1962,12 @@ impl GpuSccPlan {
                 .set_arg(7u32, fermi_tail)
                 .map_err(map_ocl_err)?;
             self.k_jacobi
-                .set_arg(8u32, n_occ as i32)
+                .set_arg(8u32, n_el)
                 .map_err(map_ocl_err)?;
             self.k_jacobi.set_arg(9u32, self.kT).map_err(map_ocl_err)?;
             if let Some(k) = self.k_jacobi_warm.as_mut() {
                 k.set_arg(7u32, fermi_tail).map_err(map_ocl_err)?;
-                k.set_arg(8u32, n_occ as i32).map_err(map_ocl_err)?;
+                k.set_arg(8u32, n_el).map_err(map_ocl_err)?;
                 k.set_arg(9u32, self.kT).map_err(map_ocl_err)?;
             }
         }

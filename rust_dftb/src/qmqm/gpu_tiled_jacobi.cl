@@ -211,7 +211,7 @@ __kernel void jacobi_cyclic_global_batched(
     // R5 tail: Fermi smearing on the just-solved spectrum — replaces the
     // separate extract_diag + fermi_occ launches on the production path.
     const int fermi_tail,           // 1 → solve Σ f_k(μ)=n_occ and write occ_w+mu
-    const int n_occ_fermi,
+    const int n_el_fermi,           // electrons = 2 Σ f_k; odd → half-filled frontier level
     const float kT,
     __global float* occ_w,          // [batch*n] out: Fermi weights f_k
     __global float* mu,             // [batch] in/out: μ warm-start in, result out
@@ -416,7 +416,7 @@ __kernel void jacobi_cyclic_global_batched(
 #ifndef JACOBI_NO_TAIL
     if (fermi_tail != 0 && stop <= 2) {
         const double kt = (double)kT;
-        const double want = (double)n_occ_fermi;
+        const double want = 0.5 * (double)n_el_fermi;
         for (int k = lid; k < n; k += lsz) le[k] = gA[k * n + k];
         barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -570,7 +570,7 @@ __kernel void jacobi_resident_batched(
     // Tail args at the SAME indices as jacobi_cyclic_global_batched (7..11)
     // so the plan's bind_solve_params set_arg calls work on both kernels.
     const int fermi_tail,
-    const int n_occ_fermi,
+    const int n_el_fermi,           // electrons = 2 Σ f_k; odd → half-filled frontier level
     const float kT,
     __global float* occ_w,
     __global float* mu,
@@ -802,7 +802,7 @@ __kernel void jacobi_resident_batched(
 #ifndef JACOBI_NO_TAIL
     if (fermi_tail != 0 && stop <= 2) {
         const double kt = (double)kT;
-        const double want = (double)n_occ_fermi;
+        const double want = 0.5 * (double)n_el_fermi;
         for (int k = lid; k < n; k += lsz) le[k] = lA[lat(k, k)];
         barrier(CLK_LOCAL_MEM_FENCE);
 
