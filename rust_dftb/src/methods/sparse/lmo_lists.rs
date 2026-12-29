@@ -137,6 +137,8 @@ fn divide(n: &[u32], cap: usize, kt0: u32, cut: impl Fn(usize) -> bool) -> Resul
 /// Terms per chunk of a flat list with `t` terms.
 pub fn chunk(t: usize) -> u32 { (t / CHUNKS).clamp(4, 12) as u32 }
 pub fn pack(n: &[u32]) -> Result<Pack> { let t: usize = n.iter().map(|&v| v as usize).sum(); divide(n, WF, chunk(t), |_| false) }
+/// The same with `kt` terms per chunk.
+pub fn pack_by(n: &[u32], kt: u32) -> Result<Pack> { divide(n, WF, kt, |_| false) }
 pub fn pack_residual(n: &[u32], unit: &[[u32; 2]]) -> Result<Pack> { divide(n, WR / 16, KTR as u32, |o| unit[o][0] != unit[o - 1][0]) }
 
 // ---- diagnostics: how much of the lists changes in a rebuild (`rebuild_stats` of lmo_bench). Groups and atoms keep their numbers over a rebuild, so entries are compared by (row, column) and terms by (output, common key) ----
