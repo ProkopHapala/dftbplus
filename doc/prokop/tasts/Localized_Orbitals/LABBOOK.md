@@ -1739,6 +1739,36 @@ With factor 0.9 the margin keeps atoms of the numeric list that lie between 0.9 
 - **Checked by me:** the rows of the table against the stored results (`debug/omm_local/spheres_py/acc.jsonl`). Not measured: dynamics, the network, time per step, other sizes, force errors in silicon, the turned box.
 - **Next:** `support=spheres` with the atoms limited to the fragments of the group's home atoms, measured on the stacks.
 
+### E84. Spheres limited to the fragment of the group, in the engine (2026-12-29; code done and checked, timing cut short)
+- **Question:** E82 left the spheres 2.4 - 2.7 times slower per step than the numeric lists on stacks, with 2.2 - 2.35 times the blocks. Does the fragment limit of E83 remove that at the same force error?
+- **Built:** `support=spheres fragment=own` (default `none`). A group takes an atom only if it is inside the sphere AND in a fragment that holds one of the group's home atoms. Fragments: covalent bonds (1.25 x the sum of the radii) and hydrogen bonds, H closer than `hbond` = 2.3 Å to N or O; number and sizes are printed. The trigger and the host contract (`check=1`) know the limit; pairs of groups are still "spheres overlap".
+- **Fragments on the stacks:** the hydrogen-bonded pairs (14 of 29 atoms at 406 atoms). The old rule (all atoms closer than 1.9 Å) gave the same only because the hydrogen bonds are 1.73, 1.88 and 1.90 Å long.
+- **Force error against exact forces, 406 atoms, steps 0.05 / 0.1 / 0.2 Å [eV/Å]:** numeric 0.022 / 0.121 / 0.201, spheres 0.022 / 0.122 / 0.203, `fragment=own` 0.022 / 0.122 / 0.203. Control with covalent bonds only (`hbond=0`), 0.1 Å: 0.65, broken as in E83.
+- **Cost.** Device = sum of the least kernel times. Path = 61 geometries, wall, best run of this session. The GPU was shared with other jobs in most runs at 406 - 3248 atoms, so wall times there are upper bounds; at 10 005 atoms nearly all runs were alone.
+
+| atoms | lists | blocks of C (x numeric) | smooth / jump step, device [ms] | rebuild, device [ms] | path 0.1 / 0.2 Å [ms] | buffers [MB] |
+|---|---|---|---|---|---|---|
+| 406 | numeric | 1 | 0.43 / 0.71 | - | - | - |
+| | spheres | 2.35 | 1.04 / 1.66 | - | - | - |
+| | own | 0.84 | 0.63 / 0.97 | - | - | - |
+| 812 | numeric | 1 | 0.74 / 1.23 | 2.21 | 462 / 116 (alone, E82: 101 / 101) | 110 |
+| | spheres | 2.35 | 1.82 / 2.90 | 2.01 | 236 / 206 (alone, E82: 188 / 201) | 160 |
+| | own | 0.85 | 1.02 / 1.55 | 1.63 | 125 / 160 | 110 |
+| 3248 | numeric | 1 | 2.44 / 4.04 | 3.79 | 353 / 435 (E82: 344 / 397) | 467 |
+| | spheres | 2.29 | 6.20 / 10.13 | 3.31 | 726 / 767 (E82: 703 / 726) | 646 |
+| | own | 0.79 | 3.10 / 4.70 | 2.35 | 312 / 341 | 438 |
+| 10 005 | numeric | 1 | 7.64 / 14.50 | 9.93 | 1333 / 1529 (E82: 1205 / 1365) | 1610 |
+| | spheres | 2.23 | 21.06 / 37.06 | 8.27 | 2379 / 2652 (E82: 2315 / 2579) | 2025 |
+| | own | 0.75 | 9.69 / 15.62 | 4.99 | 1083 / 1230 | 1505 |
+
+- **Answer:** the limit makes the spheres about twice as fast on stacks at the same force error. Against the numeric lists the single step is still slower (smooth 1.27 - 1.47 times, jump 1.08 - 1.37 times), but whole paths are 9 - 14 % shorter than the E82 numeric times at 3248 atoms and 10 % at 10 005, because rebuilds are fewer (0 / 6 against 12 / 18 at 3248) and cheaper. At 812 atoms no gain is shown.
+- **What is left (kernel times, 3248 atoms, smooth step):** `ot_rows2`, `mk_first_order`, `ot_rows` take 1.66 of 3.10 ms. The pairs of groups did not shrink with the atoms: 140 968 against 54 124 numeric. By the contract only 40 % of them have atoms within reach of H (6629 of 15 749 at 406 atoms, where numeric has 6505). **Untested idea:** keep only those pairs, still a rule by geometry alone.
+- **Checked:** contract and masks against the host at every rebuild (406 and 812 atoms); forces of `numeric` and of plain spheres byte-identical to before (3066 and 406 atoms; after the last build, which only added comments, repeated at 406 only); ribbon of 3066 atoms (one fragment): `own` byte-identical to `none`.
+- **Limits:** the fragments are frozen at the start of the path. A hydrogen bond that opens changes nothing, molecules that come together later do not join and their orbitals cannot spread over both.
+- **Unfinished:** at 10 005 atoms one or two rounds instead of three, a few jump-step values from one run (session ended). Force error only at 406 atoms. No path with an opening hydrogen bond.
+
+- **Check of mine (E84, Claude):** final code builds, repository equal to the build copy; forces of the default and of `numeric` byte-identical to the binary of 2026-12-28 (3066 atoms); stack of 812 atoms with `fragment=own`: contract, masks and rebuild equal to the host at every rebuild, blocks of C 25 906 -> 9358 (numeric lists 11 030), step by least kernel times 1.93 -> 1.09 ms. The other numbers of E84 are the agent's.
+
 ### Correction: relation to the earlier shadow method
 - The [report of 2026-12-23](../../reports/2026-12-23_shadow_md_carried_orbitals_gpu.md) already had ONE correction per geometry without SCC, and already used a bond-flow charge kernel `(1 + b L γ)⁻¹`. The bond model of E24 is therefore not new in this project.
 - It also measured the charge strength in silicon: 3.3, 5.1, 6.3 for 71, 279, 849 atoms. Our scalar α = 0.341 is stable only up to 2.9. **For large 3D systems use a smaller α (< 1/g) or the bond model.** Carbon molecules of up to 203 atoms stay below 2.9.

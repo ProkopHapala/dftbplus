@@ -20,7 +20,8 @@ pub enum OrbKind { Sigma, Pi, Lone }
 /// A bond orbital or lone pair: coefficients (s, vector p) on its home atoms.
 pub struct LewisOrbital { pub kind: OrbKind, pub parts: Vec<(usize, f64, V3)> }
 
-fn lewis_params(sym: &str) -> Result<(f64, i32, i32)> { // covalent radius Å, bonds wanted, valence electrons
+// before E84: fn lewis_params(...), private; the fragments of lmo_spheres.rs use the same covalent radii
+pub(super) fn lewis_params(sym: &str) -> Result<(f64, i32, i32)> { // covalent radius Å, bonds wanted, valence electrons
     Ok(match sym { "H" => (0.31, 1, 1), "C" => (0.76, 4, 4), "Si" => (1.11, 4, 4), "N" => (0.71, 3, 5), "O" => (0.66, 2, 6), "S" => (1.05, 2, 6),
         _ => return Err(DftbError::InvalidInput(format!("lewis_orbitals: element {sym} not supported"))) })
 }

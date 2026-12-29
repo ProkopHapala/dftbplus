@@ -194,6 +194,8 @@ pub struct LmoConfig {
     pub look_ahead: f32, pub late_at: usize,
     /// Spheres with masks: the rebuild waits for every read as the numeric one does (lmo_cells.rs), instead of launching other work meanwhile (lmo_resident.rs). For comparisons, the lists are the same.
     pub waits: bool,
+    /// Spheres: an atom belongs to a group only if it is in the same fragment as one of the group's home atoms (E84). Fragments = atoms joined by covalent bonds and by hydrogen bonds shorter than this [Å] (2.3), found at the start of the path and kept. None = no limit. Pairs of groups do not depend on it.
+    pub fragment: Option<f64>,
 }
 /// Old: kernels that look up blocks in tables groups x atoms. Aligned: the same with aligned loads. Terms: kernels of omm_terms.cl on lists of terms, no such tables. The equations are the same.
 /// Net: Terms with the kernels of omm_net.cl for the network, the Coulomb sums, H0, S, H and the forces. Nothing in it needs the matrix gamma, it is not allocated.
@@ -204,7 +206,8 @@ pub enum Flow { Old, Aligned, Terms, Net }
 pub enum Fence { Radial { width: f64 }, Border { reach: f64, second: f32 } }
 // impl Default for LmoConfig { fn default() -> Self { Self { index: Index::Terms, before E82
 impl Default for LmoConfig { fn default() -> Self { Self { index: Index::Terms, support: Support::Numeric, pair_reach: None, look_ahead: 1.0, late_at: 0,
-    waits: false,
+    // before E84: waits: false,
+    waits: false, fragment: None,
     eps: 1e-5, leave: 0.25, pair_tol: 3e-4, rcut: 5.35, skin: 0.4, pull: 0.01, tail: 0.35, cf: 0.6, adapt: 0.1, cf_range: (0.2, 0.6), r_start: 3.0, push_first: 6, push_cold: 3, grow: vec![2, 3, 5, 8], steps: (5, 10), stop: 0.02, threads: 8, group: 32, flow: Flow::Old, host_lists: false, save: None, start: None, rebuild_stats: false, host_rebuild: false, cell_rebuild: true, near: 0.0, alike: 0.0, members: 1, all_pairs: false, gain: 0.0, gain_every: 2, settle: 0, settle_steps: 4, confine: 0.0, fence: Fence::Radial { width: 1.5 }, fence_spare: false, fence_own: false, fill: 0.0, fill_near: false, fill_margin: 0.0, fill_class: false, report_drops: false, pushes: 1, step_len: 1.0, check_lists: false } } }
 
 /// What was created and done so far. `buffers` must not change between geometries unless `rebuilds` does.
@@ -750,7 +753,8 @@ self.build(K::ListJoin, size(j.out), &join(j, at[i], 0))?; } if masks { self.mk_
         if self.cfg.fill_class { for r in &mut self.radius { *r = *CLASSES.iter().find(|&&k| k >= *r).ok_or_else(|| DftbError::InvalidInput(format!("LmoEngine: fill_class: radius {r} Å is above the largest class {CLASSES:?}")))?; } }
         use super::lmo_topology::{BOND, NONE}; let mut mol = vec![NONE; n]; let mut nm = 0; for i in 0..n { if mol[i] != NONE { continue; } let mut s = vec![i]; mol[i] = nm; while let Some(j) = s.pop() { let q = [x[j][0], x[j][1], x[j][2], 0.0]; for k in 0..n { if mol[k] == NONE && d2(&x[k], &q) < BOND * BOND { mol[k] = nm; s.push(k); } } } nm += 1; }
         if self.cfg.support == Support::Spheres { let r = self.radius.clone(); self.put(B::Rad, &r)?; self.copy(B::Xyz, B::Xold, 4 * n)?; }
-        let touched: Vec<Vec<u32>> = (0..rows.n()).map(|g| if self.cfg.fill_near { let mut v: Vec<u32> = rows.row(g).iter().map(|&a| mol[a as usize]).collect(); v.sort_unstable(); v.dedup(); v } else { vec![] }).collect(); let f = Rows::from_lists(&touched); self.put(B::Frow, &f.ptr)?; self.put(B::Fcol, &f.col)?; self.put(B::Mol, &mol)?;
+        // before E84: let touched: Vec<Vec<u32>> = (0..rows.n()).map(|g| if self.cfg.fill_near { let mut v: Vec<u32> = rows.row(g).iter().map(|&a| mol[a as usize]).collect(); v.sort_unstable(); v.dedup(); v } else { vec![] }).collect(); let f = Rows::from_lists(&touched); self.put(B::Frow, &f.ptr)?; self.put(B::Fcol, &f.col)?; self.put(B::Mol, &mol)?;
+        let touched: Vec<Vec<u32>> = (0..rows.n()).map(|g| if self.cfg.fill_near { let mut v: Vec<u32> = rows.row(g).iter().map(|&a| mol[a as usize]).collect(); v.sort_unstable(); v.dedup(); v } else { vec![] }).collect(); /* E84: the next two statements are new */ if let Some(d) = self.cfg.fragment { (mol, nm) = self.sp_fragments(x, d)?; } let touched = if self.cfg.fragment.is_some() { self.sp_owners(&mol) } else { touched }; let f = Rows::from_lists(&touched); self.put(B::Frow, &f.ptr)?; self.put(B::Fcol, &f.col)?; self.put(B::Mol, &mol)?;
         self.full = true; self.frags = (mol, touched); let mut had = 0; let mut k = 0; while self.missing(x)?.0 > 0 { let now = self.c(Cnt::Nx); if now == had || k == 20 { break; } had = now; self.grow = true; self.rebuild_at(x)?; k += 1; }
         self.check_full(x)?; let mut r = self.radius.clone(); r.sort_by(f64::total_cmp); log::info!("lmo_engine: lists by geometry after {k} rebuilds: {} blocks of C, {} in the numeric lists; radius median {:.1}, largest {:.1} Å; {nm} fragments", self.c(Cnt::Nx), rows.col.len(), r[r.len() / 2], r[r.len() - 1]);
         if self.cfg.support == Support::Spheres { let q = |p: usize| r[(r.len() - 1) * p / 100]; log::info!("lmo_engine: spheres: radii [Å] at 10 / 25 / 50 / 75 / 90 / 99 %: {:.1} / {:.1} / {:.1} / {:.1} / {:.1} / {:.1}; {:.2} x the blocks of the numeric lists", q(10), q(25), q(50), q(75), q(90), q(99), self.c(Cnt::Nx) as f64 / rows.col.len() as f64); }

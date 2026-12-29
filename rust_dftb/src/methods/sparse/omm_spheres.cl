@@ -1,12 +1,15 @@
 // The sphere contract (LmoConfig::support = Spheres, lmo_spheres.rs, LABBOOK E82). Compiled behind omm_rebuild.cl and omm_cells.cl (GU, OU, WG32, ITEM, EACH, WIDE_BOX, PACK, rb_find, IS_LONG, SLOTS), only with support = Spheres.
 // Every group of orbitals has a sphere: centre = mean of its home atoms, radius fixed at the start of the path. Everything here follows from positions; no coefficient, energy or residual is read.
 //   atoms: inside the radius -> listed; a listed atom leaves only `more` beyond it;  pairs: two groups whose spheres (radius + more) come closer than `reach`
+//   with a fragment limit an atom must also belong to a fragment of the group's home atoms (sp_own); the pairs do not know the limit
 // One owner per output, gather only, no atomics: hits are counted by the 32 work-items first, their places follow from the sum over the items before, a second pass writes them.
 //   ball[g] = (centre, radius);  org[0] = (corner of the grid along its three axes, width of a cell), org[1] = (which of x, y, z each axis is, cells from home from which a group is long);  tab[g * room + i] = atoms of group g, sorted
 #define GD4 __global const double4* restrict
 #define GU4 __global const uint4* restrict
 // After pass 0: k = first place of work-item l, T = all hits
 #define PLACES(N, T, k) { N[l] = k; barrier(CLK_LOCAL_MEM_FENCE); k = 0; for (uint i_ = 0; i_ < l; ++i_) k += N[i_]; if (l == 31) T = k + N[31]; barrier(CLK_LOCAL_MEM_FENCE); }
+// Fragment limit (E84): mol[i] = fragment of atom i, fcol[frow[g] ..] = the few fragments of the home atoms of group g; an empty row = no limit
+bool sp_own(GU mol, GU fcol, const uint f0, const uint f1, const uint i) { bool in = f0 == f1; for (uint f = f0; f < f1; ++f) in |= fcol[f] == mol[i]; return in; }
 
 // Centres and radii. A home atom is never outside: the radius grows to the farthest one if need be
 __kernel void sp_centres(const uint cnt, GU hrow, GU home, GD4 x, __global const double* restrict rad, __global double4* restrict ball) {
@@ -14,11 +17,14 @@ __kernel void sp_centres(const uint cnt, GU hrow, GU home, GD4 x, __global const
     double r = 0.0; for (uint h = h0; h < h1; ++h) { const double3 d = x[home[h]].xyz - c; r = fmax(r, d.x * d.x + d.y * d.y + d.z * d.z); } ball[t] = (double4)(c, fmax(rad[t], sqrt(r) + 1e-3));
 }
 // Atoms of every sphere out of the cells it touches. num = (atoms, distance of the home cell from the ends of the box of the sphere), box = first and last cell of the sphere, nl = long group: as ce_choose. More atoms than `room`: only counted, the host sees it in num
-WG32 void sp_atoms(const float more, const uint room, GD4 org, GU4 gr, GU cs, GU4 xs, GD4 x, GD4 ball, GU xrow, GU2 xblk, GU hrow, GU home, GU4 ac, OU tab, __global uint4* restrict num, OU nl, __global uint4* restrict box, __local uint* V) {
+// before E84: WG32 void sp_atoms(const float more, const uint room, GD4 org, GU4 gr, GU cs, GU4 xs, GD4 x, GD4 ball, GU xrow, GU2 xblk, GU hrow, GU home, GU4 ac, OU tab, __global uint4* restrict num, OU nl, __global uint4* restrict box, __local uint* V) {
+WG32 void sp_atoms(const float more, const uint room, GD4 org, GU4 gr, GU cs, GU4 xs, GD4 x, GD4 ball, GU xrow, GU2 xblk, GU hrow, GU home, GU4 ac, OU tab, __global uint4* restrict num, OU nl, __global uint4* restrict box, __local uint* V, GU mol, GU frow, GU fcol) {
+    const uint f0 = frow[get_group_id(0)], f1 = frow[get_group_id(0) + 1];
     __local uint N[32], T; const uint l = get_local_id(0), g = get_group_id(0), x0 = xrow[g], x1 = xrow[g + 1]; const uint4 n = gr[0]; const double4 s = ball[g], o = org[0]; const double p[3] = {s.x, s.y, s.z}; const uint3 ax = convert_uint3(org[1].xyz); const double3 q = (double3)(p[ax.x], p[ax.y], p[ax.z]) - o.xyz; const double R = s.w + more + 1e-3;
     const int4 top = convert_int4(n) - 1; uint4 a = convert_uint4(clamp(convert_int4_rtn((double4)(q - R, 0.0) / o.w), (int4)(0), top)), b = convert_uint4(clamp(convert_int4_rtn((double4)(q + R, 0.0) / o.w), (int4)(0), top)); a.w = b.w = 0;
     const float r1 = (float)s.w, r2 = r1 + more; uint k = 0;
-    for (uint pass = 0; pass < 2; ++pass) { EACH(cs, a, b, r) { const uint i = xs[r].w; const float3 d = convert_float3(x[i].xyz - s.xyz); const float u = dot(d, d); bool in = u <= r1 * r1; if (!in && u <= r2 * r2) { const uint m = rb_find(xblk, x0, x1, i); in = m < x1 && xblk[m].y == i; } if (in) { if (pass && k < room) V[k] = i; ++k; } } if (!pass) PLACES(N, T, k) }
+    // before E84: for (uint pass = 0; pass < 2; ++pass) { EACH(cs, a, b, r) { const uint i = xs[r].w; const float3 d = convert_float3(x[i].xyz - s.xyz); const float u = dot(d, d); bool in = u <= r1 * r1; if (!in && u <= r2 * r2) { const uint m = rb_find(xblk, x0, x1, i); in = m < x1 && xblk[m].y == i; } if (in) { if (pass && k < room) V[k] = i; ++k; } } if (!pass) PLACES(N, T, k) }
+    for (uint pass = 0; pass < 2; ++pass) { EACH(cs, a, b, r) { const uint i = xs[r].w; const float3 d = convert_float3(x[i].xyz - s.xyz); const float u = dot(d, d); bool in = u <= r1 * r1; if (!in && u <= r2 * r2) { const uint m = rb_find(xblk, x0, x1, i); in = m < x1 && xblk[m].y == i; } if (in && sp_own(mol, fcol, f0, f1, i)) { if (pass && k < room) V[k] = i; ++k; } } if (!pass) PLACES(N, T, k) }
     barrier(CLK_LOCAL_MEM_FENCE); const uint m = min(T, room); for (uint i = l; i < m; i += 32) { const uint v = V[i]; uint c = 0; for (uint j = 0; j < m; ++j) c += V[j] < v; tab[(size_t)g * room + c] = v; }
     if (l) return; const uint4 h = ac[home[hrow[g]]]; uint4 e = max(abs_diff(h, a), abs_diff(h, b)); const uint far = any(e.xyz > (uint3)((uint)org[1].w)); if (far) e = 0; num[g] = T ? (uint4)(T, e.xyz) : (uint4)(NONE, 2, 0, 0); nl[g] = far; a.w = far; box[2 * g] = a; box[2 * g + 1] = b;
 }
@@ -44,10 +50,13 @@ WG32 void sp_pairs(const float more, const float reach, const uint part, GU4 gr,
     barrier(CLK_LOCAL_MEM_FENCE); const uint m = T; if (m <= part) for (uint i = l; i < m; i += 32) { const uint j = CL[i]; uint c = 0; for (uint e = 0; e < m; ++e) c += CL[e] < j; up[q[g].y + c] = j; } if (l == 0) num[g] = (uint4)(m <= part ? m : 0, 0, m, 0);
 }
 // Does a sphere lack an atom that lies deeper inside it than `deep`? All atoms of the cells that the sphere touched at the last rebuild, at the present positions x and at the expected ones (see sp_moved). The box reaches `more` beyond the radius, so an atom outside it would have come deep + more closer: that is tested by the largest moves of sp_moved. o[g] = 1 now + 2 at the expected geometry
-WG32 void sp_inside(const float deep, const float ahead, GU4 gr, GU cs, GU4 xs, __global const float4* restrict x, __global const float4* restrict xo, GD4 ball, GU hrow, GU home, GU4 box, GU xrow, GU2 xblk, OU o) {
+// before E84: WG32 void sp_inside(const float deep, const float ahead, GU4 gr, GU cs, GU4 xs, __global const float4* restrict x, __global const float4* restrict xo, GD4 ball, GU hrow, GU home, GU4 box, GU xrow, GU2 xblk, OU o) {
+WG32 void sp_inside(const float deep, const float ahead, GU4 gr, GU cs, GU4 xs, __global const float4* restrict x, __global const float4* restrict xo, GD4 ball, GU hrow, GU home, GU4 box, GU xrow, GU2 xblk, OU o, GU mol, GU frow, GU fcol) {
+    const uint f0 = frow[get_group_id(0)], f1 = frow[get_group_id(0) + 1]; // atoms of other fragments are never missing
     __local uint F[32]; const uint l = get_local_id(0), g = get_group_id(0), x0 = xrow[g], x1 = xrow[g + 1], h0 = hrow[g], h1 = hrow[g + 1]; const uint4 n = gr[0], a = box[2 * g], b = box[2 * g + 1]; const float r = fmax((float)ball[g].w - deep, 0.0f);
     float3 c = 0.0f, e = 0.0f; const float3 z = x[home[h0]].xyz; for (uint h = h0; h < h1; ++h) { const float3 p = x[home[h]].xyz; c += p - z; e += p - xo[home[h]].xyz; } c = z + c / (float)(h1 - h0); e = c + ahead * e / (float)(h1 - h0); uint f = 0;
-    EACH(cs, a, b, q) { const uint i = xs[q].w; const float3 p = x[i].xyz, d = p - c, u = p + ahead * (p - xo[i].xyz) - e; const uint w = (dot(d, d) < r * r ? 1u : 0u) | (dot(u, u) < r * r ? 2u : 0u); if (w & ~f) { const uint k = rb_find(xblk, x0, x1, i); if (k >= x1 || xblk[k].y != i) f |= w; } }
+    // before E84: EACH(cs, a, b, q) { const uint i = xs[q].w; const float3 p = x[i].xyz, d = p - c, u = p + ahead * (p - xo[i].xyz) - e; const uint w = (dot(d, d) < r * r ? 1u : 0u) | (dot(u, u) < r * r ? 2u : 0u); if (w & ~f) { const uint k = rb_find(xblk, x0, x1, i); if (k >= x1 || xblk[k].y != i) f |= w; } }
+    EACH(cs, a, b, q) { const uint i = xs[q].w; const float3 p = x[i].xyz, d = p - c, u = p + ahead * (p - xo[i].xyz) - e; const uint w = (dot(d, d) < r * r ? 1u : 0u) | (dot(u, u) < r * r ? 2u : 0u); if ((w & ~f) && sp_own(mol, fcol, f0, f1, i)) { const uint k = rb_find(xblk, x0, x1, i); if (k >= x1 || xblk[k].y != i) f |= w; } }
     F[l] = f; barrier(CLK_LOCAL_MEM_FENCE); if (l) return; for (uint i = 1; i < 32; ++i) f |= F[i]; o[g] = f;
 }
 // Trigger of the next rebuild, once per geometry: moves since the last rebuild (xd), f32 positions x; xo = positions of the geometry before; the next geometry is expected at x + ahead (x - xo).
