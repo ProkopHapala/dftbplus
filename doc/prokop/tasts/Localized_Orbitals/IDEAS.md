@@ -350,6 +350,26 @@ After E54-E58. **Only M1 is tested (E59); gains are arithmetic from the time tab
 - **How it fits the layout:** the group bound stays the broad phase and decides lists, pairs and storage (4x4 blocks per group and atom). A sphere per orbital is then a narrow-phase rule inside the blocks: which of the 4 rows of a block may be non-zero. In the present kernels that saves no time (a block is multiplied whole); it would pay only if it lets the group bound shrink, or as a cleaner confinement.
 - **Cheap test first (diagnostic on the host, no new kernel):** for each orbital the centre of its weight and the radius that holds its numeric atoms; compare the atoms in the four own spheres with the atoms in the group sphere, and with a radius set by a quantile instead of the farthest atom. That separates (a), (b), (c). Then decide between: radius by quantile, regrouping so that d is small (`members`), an oriented box for elongated orbitals, or own spheres.
 
+- **Tested the same day (static, Python, `scripts/LBO_ML/orbital_spheres_test.py`; agent's runs, table checked by Claude against the stored results; one geometry per system, best orbitals inside the support, no network).** Blocks per group relative to the numeric list at 1e-3 / force error [eV/Å]:
+
+| rule | ribbon 378 atoms | stack 203 atoms |
+|---|---|---|
+| numeric list 1e-3 (baseline) | 1.00 / 0.062 | 1.00 / 0.031 |
+| group sphere, engine's rule | 1.46 / 0.034 | 2.07 / 0.015 |
+| own sphere per orbital, united over the group | 1.44 / 0.036 | 2.44 / 0.006 |
+| numeric list with as many blocks as the group sphere | 1.46 / 0.016 | 2.07 / 0.0005 |
+| group sphere shrunk to the blocks of the numeric list | 1.00 / 0.149 | 1.00 / 0.48 |
+| own spheres shrunk to the blocks of the numeric list | 1.00 / 0.116 | 1.00 / 0.25 |
+| group sphere, only atoms of the hydrogen-bonded pair of molecules | - | 1.24 / 0.015 |
+| group sphere, only atoms of the own molecule | - | 1.09 / 0.57 (broken) |
+
+- **Own spheres per orbital do not save blocks** (1.44 against 1.46 on the ribbon at the same error). The centres are shifted (1.2 Å median; 3.2 Å in a silicon crystal), but the group radius exceeds the largest own radius by only 0.8 Å (ribbon) and nothing (stack). Cause (b) is 2 - 3 % on the ribbon; Claude's estimate of 25 - 35 % above was wrong. Own spheres would pay only if the kernels used sparsity inside a block (atoms per orbital: 32.5 against 43.8).
+- **A sphere is a worse support than the numeric list per block**, by a factor 2 - 15 in the force error at equal blocks. At equal error the group sphere needs about 1.2 (ribbon) and 1.9 (stack) times the blocks (agent's interpolation). Shrinking the radius (quantile of the weight, scaling) does not work: it cuts near atoms that matter.
+- **The fragment as a limit of the sphere works for the stack:** restricted to the hydrogen-bonded pair of molecules the blocks fall from 2.07 to 1.24 at the same error. The single covalent molecule as fragment breaks it (lone pairs are cut from the N-H across the hydrogen bond). This is the user's fragment idea, applied to the bound.
+- **Ribbon: no fix found.** The excess is far atoms of long orbitals and shape; a box turned to the axes of the group has 1.16 times the blocks (force error not tested). Grouping by nearest centres makes the ribbon worse (it mixes wide and short orbitals) and helps silicon.
+- **Not measured:** dynamics, the network, time per step, other sizes, force errors in silicon.
+- **Next in the engine (not done):** `support=spheres` with the atoms limited to a fragment list (the engine has `fill_near`: molecules that the numeric list of the group touches; check what it does on hydrogen-bonded pairs), measured on the stacks.
+
 ## 9. Proposed order
 
 Done: network and complete method in OpenCL (E37), error against geometry step (E38). **Current work plan: [`Plan_Kernels_and_Direct_C.md`](Plan_Kernels_and_Direct_C.md).** Rule from the user: benchmark forces against the geometry step, not optimizers.
