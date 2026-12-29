@@ -166,6 +166,23 @@ pub fn group(keep: &[Vec<u32>], n: usize) -> Vec<Vec<usize>> {
     out
 }
 
+/// Compact groups: like `group`, but an orbital joins only if it shares an atom with the union and its centre lies within `d` Å of the centre of the first orbital of the group; if there is none, the group stays incomplete.
+/// `alike` > 0: a partner costs `alike` atoms more per atom of difference in length to the first orbital (wide with wide).
+pub fn group_near(keep: &[Vec<u32>], n: usize, centre: &[[f64; 3]], d: f64, alike: f64) -> Vec<Vec<usize>> {
+    let m = keep.len(); let (at, _) = Rows::from_lists(keep).transpose(n); let mut order: Vec<usize> = (0..m).collect(); order.sort_by_key(|&i| std::cmp::Reverse(keep[i].len())); let mut free = vec![true; m]; let mut out = Vec::with_capacity(m / 4 + 1);
+    let (mut common, mut inside) = (vec![0usize; m], vec![usize::MAX; n]); let mut seen: Vec<usize> = vec![];
+    for i in order {
+        if !free[i] { continue; } let (mut g, mut size) = (vec![i], 0usize); free[i] = false; let near = |j: usize| (0..3).map(|k| (centre[i][k] - centre[j][k]).powi(2)).sum::<f64>() <= d * d;
+        loop {
+            for &a in &keep[g[g.len() - 1]] { if inside[a as usize] != i { inside[a as usize] = i; size += 1; for &j in at.row(a as usize) { if common[j as usize] == 0 { seen.push(j as usize); } common[j as usize] += 1; } } }
+            if g.len() == 4 { break; } let cost = |j: usize| (size + keep[j].len() - 2 * common[j]) as f64 + alike * keep[j].len().abs_diff(keep[i].len()) as f64;
+            match seen.iter().copied().filter(|&j| free[j] && near(j)).min_by(|&a, &b| cost(a).total_cmp(&cost(b)).then(a.cmp(&b))) { Some(j) => { g.push(j); free[j] = false; } None => break }
+        }
+        for j in seen.drain(..) { common[j] = 0; } out.push(g);
+    }
+    out
+}
+
 /// Supports: groups of four orbitals x atoms (`x`: C; `y`: H C and S C), kept pairs of groups (`o`) and all index arrays of the kernels.
 /// `ya`: groups with a block of `y` on each atom (rows of `ywork`). The tables `pos_*` are empty unless asked for.
 #[derive(Debug, Clone, Default)]
