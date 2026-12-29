@@ -33,6 +33,11 @@ mod lab;
 #[path = "lmo_index.rs"]
 mod index;
 pub use index::Index;
+#[path = "lmo_spheres.rs"]
+mod spheres;
+pub use spheres::Support;
+#[path = "lmo_masks.rs"]
+mod masks;
 
 const HA: f64 = 27.211386;
 const BOHR: f64 = 0.529177210903;
@@ -70,7 +75,10 @@ names!(/// Device buffers (names as in lmo_cl.py).
     // confinement: weight f of every block of C; lists by geometry: spheres, fragment of every atom, fragments of every group
     Fc, Ball, Mol, Frow, Fcol,
     // `index` (lmo_index.rs): words per row and their starts
-    Ixn, Ixs);
+    // Ixn, Ixs); before E82
+    Ixn, Ixs,
+    // `support` = Spheres (lmo_spheres.rs): radii, corner and axes of the grid, atoms of every group before they are packed, moves since the last rebuild
+    Rad, Org, Stl, Moved, Lacks);
 /// Term lists and what they join (omm_lists.cl): name, work-groups, outputs, table block -> rows, swapped?, rows A and B = (first entry, keys, their stride and offset, values, their stride; 0 = the entry itself), then wg, it, un, tm. Host version: `lmo_lists::sides`.
 struct Join { q: char, c: Cnt, out: B, blk: B, swap: bool, a: Side, b: Side, to: [B; 4] }
 type Side = (B, B, u32, u32, B, u32);
@@ -180,6 +188,10 @@ pub struct LmoConfig {
     pub check_lists: bool,
     /// How the projections, the shift and the contraction over shared atoms find their blocks (E81, lmo_index.rs). Terms: lists of block pairs. Others: flow Net, rebuild through cells or on the host.
     pub index: Index,
+    /// Who decides on atoms and pairs in a rebuild on a path (E82, lmo_spheres.rs). Numeric: limits on energies and overlaps, or the options above. Spheres: geometry alone; `LmoConfig::spheres` sets everything that belongs to it, a contradicting setting is an error. `pair_reach`: two groups form a pair when the gap between their spheres is smaller than this [Å]; None = 0, they overlap.
+    pub support: Support, pub pair_reach: Option<f64>,
+    /// Spheres: the test for the next rebuild looks this many times the last move ahead (1). `late_at` = k: diagnostic, geometry k is treated as if it had been computed with lists that were too short (0 = off).
+    pub look_ahead: f32, pub late_at: usize,
 }
 /// Old: kernels that look up blocks in tables groups x atoms. Aligned: the same with aligned loads. Terms: kernels of omm_terms.cl on lists of terms, no such tables. The equations are the same.
 /// Net: Terms with the kernels of omm_net.cl for the network, the Coulomb sums, H0, S, H and the forces. Nothing in it needs the matrix gamma, it is not allocated.
@@ -188,7 +200,8 @@ pub enum Flow { Old, Aligned, Terms, Net }
 /// Shape of the confinement. Radial: ((d - R0) / (R - R0))^2 beyond R0 = R - width, d = distance from the centroid of the group's weight, R = that of the farthest atom of the list. Border: 1 on atoms of the list with an atom outside it within `reach` [Å], `second` on their neighbours within the same reach, 0 elsewhere.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Fence { Radial { width: f64 }, Border { reach: f64, second: f32 } }
-impl Default for LmoConfig { fn default() -> Self { Self { index: Index::Terms,
+// impl Default for LmoConfig { fn default() -> Self { Self { index: Index::Terms, before E82
+impl Default for LmoConfig { fn default() -> Self { Self { index: Index::Terms, support: Support::Numeric, pair_reach: None, look_ahead: 1.0, late_at: 0,
     eps: 1e-5, leave: 0.25, pair_tol: 3e-4, rcut: 5.35, skin: 0.4, pull: 0.01, tail: 0.35, cf: 0.6, adapt: 0.1, cf_range: (0.2, 0.6), r_start: 3.0, push_first: 6, push_cold: 3, grow: vec![2, 3, 5, 8], steps: (5, 10), stop: 0.02, threads: 8, group: 32, flow: Flow::Old, host_lists: false, save: None, start: None, rebuild_stats: false, host_rebuild: false, cell_rebuild: true, near: 0.0, alike: 0.0, members: 1, all_pairs: false, gain: 0.0, gain_every: 2, settle: 0, settle_steps: 4, confine: 0.0, fence: Fence::Radial { width: 1.5 }, fence_spare: false, fence_own: false, fill: 0.0, fill_near: false, fill_margin: 0.0, fill_class: false, report_drops: false, pushes: 1, step_len: 1.0, check_lists: false } } }
 
 /// What was created and done so far. `buffers` must not change between geometries unless `rebuilds` does.
@@ -201,7 +214,10 @@ pub struct LmoStats { pub buffers: usize, pub kernels: usize, pub launches: usiz
     /// Last geometry: host time until everything is launched, and all of it [ms].
     pub ms_launch: f64, pub ms_all: f64,
     /// Rebuilds and starts: time of each part [ms], summed over all of them so far. Flow Terms: terms in all lists, H C by the list or by staged rows, how often the order of the outputs was made.
-    pub parts: Vec<(&'static str, f64)>, pub terms: usize, pub h_by_list: bool, pub orders: usize }
+    // pub parts: Vec<(&'static str, f64)>, pub terms: usize, pub h_by_list: bool, pub orders: usize } before E82
+    pub parts: Vec<(&'static str, f64)>, pub terms: usize, pub h_by_list: bool, pub orders: usize,
+    /// `support` = Spheres: geometries that got new lists after they had been computed; largest move of an atom and of a centre since the last rebuild [Å].
+    pub late: usize, pub moved: (f32, f32) }
 impl LmoStats { fn part(&mut self, name: &'static str, t: &mut Instant) { let ms = t.elapsed().as_secs_f64() * 1e3; *t = Instant::now(); match self.parts.iter_mut().find(|p| p.0 == name) { Some(p) => p.1 += ms, None => self.parts.push((name, ms)) } } }
 
 /// Kernel argument: buffer, network array, count, or a number. Numbers that change from launch to launch are given to `run`.
@@ -222,7 +238,12 @@ names!(/// Launches. The same kernel with other buffers is another kernel object
     NTurn, NStart, NAssemble, NPot1, NPot2, NPot4, NCoul1, NCoul2, NCoul4, NSumMoved, NSumMix, NCharges, OrderCp, NList2Cp, NPush, NOverlapCp, NProjectCp, NFirstOrder,
     NAtomsNq, NAtomsDq, NAtomsWideNq, NAtomsWideDq, NPairs, NPairsWide, NGroups, NGroupsCp, NCouple, NPushCp, NStep, NForces,
     // `index` other than terms (omm_index.cl)
-    IxFill, IxBound, IxMasksMerge, IxMasksLook, IxPairsMerge, IxPairsLook, IxLengths, IxWords, IxTable);
+    // IxFill, IxBound, IxMasksMerge, IxMasksLook, IxPairsMerge, IxPairsLook, IxLengths, IxWords, IxTable); before E82
+    IxFill, IxBound, IxMasksMerge, IxMasksLook, IxPairsMerge, IxPairsLook, IxLengths, IxWords, IxTable,
+    // `support` = Spheres (omm_spheres.cl)
+    SpCentres, SpAtoms, SpRows, SpColumns, SpPairs, SpMoved, SpInside,
+    // and no term lists (omm_masks.cl)
+    MkMerge, MkLook, MkResidualMerge, MkResidualLook, MkFill, MkFillResidual);
 impl K {
     /// What takes the place of a launch of the old flow; empty: it stays. Products that the old flow fuses are apart here: with one partial sum per launch a work-group needs half the local memory and more of them run at once (A and R at 10 000 atoms 0.72 instead of 1.75 ms, equal at 203 atoms).
     fn terms(self) -> &'static [K] { match self { K::OverlapR => &[K::TOverlapR], K::Project2 => &[K::TOverlapR, K::TProjectA], K::MixPush => &[K::TPush], K::MixStep => &[K::TPush, K::TMixRes], K::MulRA => &[K::TMulRA], K::Residual => &[K::TResidual], K::ResidualY => &[K::TResidualY], K::Groups => &[K::TGroups], K::Pauli => &[K::TPauli], K::Predict => &[K::TPredict], K::Step => &[K::TStep], K::Density => &[K::TDensityD, K::TDensityW], _ => &[] } }
@@ -364,6 +385,10 @@ pub struct LmoEngine {
     fenced: bool, fence: Vec<f32>, slope: Vec<f32>,
     /// Lists by geometry (`fill`): in use, radius of every group [Å].
     full: bool, radius: Vec<f64>, frags: (Vec<u32>, Vec<Vec<u32>>),
+    /// `support` = Spheres: room for the atoms of a sphere, 0 = not known yet; new lists before the next geometry; this one was computed with lists that had become too short; what `sp_moved` and `sp_inside` answered.
+    sroom: usize, due: bool, late: bool, h_moved: Vec<f32>, h_lacks: Vec<u32>,
+    /// No term lists (lmo_masks.rs): words of the index data per output of every list, words of the two masks of the residual.
+    mroom: [usize; 9], mwords: [usize; 2],
 }
 /// Classes of radii [Å] for `fill_class`.
 const CLASSES: [f64; 7] = [4.0, 6.0, 8.0, 11.0, 16.0, 22.0, 32.0];
@@ -384,19 +409,24 @@ impl LmoEngine {
         lap("tables"); let lists = AtomLists::new(&sp, x, cfg.rcut, &rrep, cfg.skin, cfg.threads)?; let dmax = lists.max_neighbours() + 12;
         let net_flow = cfg.flow == Flow::Net; let (skt, skp) = sk_table(&pk.ctrl, &pk.meta, &pk.parm, nc); let far = rrep.iter().flatten().fold(0.0, |a: f64, &b| a.max(b)); if net_flow && far > cfg.rcut { return bad(format!("LmoEngine::new: repulsion reaches {far:.2} Å, the forces of the flow Net are summed over the neighbours within rcut {} Å", cfg.rcut)); }
         let terms = matches!(cfg.flow, Flow::Terms | Flow::Net); if cfg.gain > 0.0 && (!terms || cfg.gain_every == 0) { return bad(format!("LmoEngine::new: gain = {} needs the flow Terms or Net and gain_every > 0, got {:?} and {}", cfg.gain, cfg.flow, cfg.gain_every)); } if cfg.settle > 0 && (!terms || cfg.settle_steps == 0) { return bad(format!("LmoEngine::new: settle = {} needs the flow Terms or Net and settle_steps > 0, got {:?} and {}", cfg.settle, cfg.flow, cfg.settle_steps)); } if cfg.confine != 0.0 && !(cfg.confine > 0.0 && cfg.confine.is_finite() && cfg.flow == Flow::Net && cfg.cell_rebuild && !cfg.host_rebuild && cfg.settle_steps > 0) { return bad(format!("LmoEngine::new: confine = {} needs a positive number, the flow Net, rebuilds through cells and settle_steps > 0, got {:?} and {}", cfg.confine, cfg.flow, cfg.settle_steps)); } if cfg.fill != 0.0 && !(cfg.fill > 0.0 && cfg.fill.is_finite() && cfg.flow == Flow::Net && cfg.cell_rebuild && !cfg.host_rebuild && cfg.settle_steps > 0 && cfg.gain == 0.0) { return bad(format!("LmoEngine::new: fill = {} needs a positive number, the flow Net, rebuilds through cells, settle_steps > 0 and no gain, got {:?}, {} and {}", cfg.fill, cfg.flow, cfg.settle_steps, cfg.gain)); } if !(cfg.fill_margin >= 0.0 && cfg.fill_margin.is_finite()) || (cfg.fill == 0.0 && (cfg.fill_margin > 0.0 || cfg.fill_class)) { return bad(format!("LmoEngine::new: fill_margin = {} (fill_class {}) must be >= 0 and needs fill, got {}", cfg.fill_margin, cfg.fill_class, cfg.fill)); } let mut src = vec![include_str!("sparse_hs.cl"), include_str!("sparse_gamma.cl"), if cfg.flow == Flow::Old { "" } else { ALIGNED }, include_str!("omm_sparse.cl"), include_str!("omm_learned.cl")]; if terms { src.extend([include_str!("omm_terms.cl"), include_str!("omm_lists.cl"), include_str!("omm_rebuild.cl"), include_str!("omm_cells.cl")]); } if net_flow { src.push(include_str!("omm_net.cl")); }
-        if cfg.index != Index::Terms { if !net_flow || cfg.host_lists || !(cfg.cell_rebuild || cfg.host_rebuild) { return bad(format!("LmoEngine::new: index = {:?} needs the flow Net, lists made on the GPU and rebuilds through cells or on the host, got flow {:?}, host_lists {}, cell_rebuild {}, host_rebuild {}", cfg.index, cfg.flow, cfg.host_lists, cfg.cell_rebuild, cfg.host_rebuild)); } src.push(include_str!("omm_index.cl")); }
+        cfg.test_spheres()?; if cfg.support == Support::Spheres { src.push(include_str!("omm_spheres.cl")); }
+        // before E82: if cfg.index != Index::Terms { if !net_flow || cfg.host_lists || !(cfg.cell_rebuild || cfg.host_rebuild) { return bad(format!("LmoEngine::new: index = {:?} needs the flow Net, lists made on the GPU and rebuilds through cells or on the host, got flow {:?}, host_lists {}, cell_rebuild {}, host_rebuild {}", cfg.index, cfg.flow, cfg.host_lists, cfg.cell_rebuild, cfg.host_rebuild)); } src.push(include_str!("omm_index.cl")); }
+        if cfg.index != Index::Terms { if !net_flow || cfg.host_lists || !(cfg.cell_rebuild || cfg.host_rebuild) { return bad(format!("LmoEngine::new: index = {:?} needs the flow Net, lists made on the GPU and rebuilds through cells or on the host, got flow {:?}, host_lists {}, cell_rebuild {}, host_rebuild {}", cfg.index, cfg.flow, cfg.host_lists, cfg.cell_rebuild, cfg.host_rebuild)); } src.push(include_str!("omm_index.cl")); } let more = if cfg.masks() { masks::source()? } else { String::new() }; src.push(&more);
         let prog = ocl::Program::builder().devices(rt.device().clone()).src(src.concat()).cmplr_opt(format!("-DDFAC=1.0f -DPUSH=1.0f -DDEAD=0.0f -DSTEP={:?}f -DDMAX={dmax} -DWF={} -DWR={} -DNSR={} -DNPC={} -cl-mad-enable -cl-fast-relaxed-math{}", cfg.step_len, lmo_lists::WF, lmo_lists::WR, lmo_lists::STAGE_MAX + 1, lmo_lists::PIECE, if net_flow { format!(" -DNCT={} -DMINT={max_int}", nc + 2) } else { String::new() })).build(rt.context()).map_err(map_ocl_err)?; lap("program");
-        let mut table = launches(nc as u32, max_int as u32, cfg.tail, cfg.pull, cfg.group); let more = launches_terms(cfg.tail, cfg.group); let last = launches_net(cfg.tail, cfg.pull, cfg.group); if table.len() + more.len() + last.len() + index::launches().len() != K::ALL.len() { return bad(format!("LmoEngine::new: {} launches defined, {} names", table.len() + more.len() + last.len(), K::ALL.len())); }
+        // before E82: let mut table = launches(nc as u32, max_int as u32, cfg.tail, cfg.pull, cfg.group); let more = launches_terms(cfg.tail, cfg.group); let last = launches_net(cfg.tail, cfg.pull, cfg.group); if table.len() + more.len() + last.len() + index::launches().len() != K::ALL.len() { return bad(format!("LmoEngine::new: {} launches defined, {} names", table.len() + more.len() + last.len(), K::ALL.len())); }
+        let mut table = launches(nc as u32, max_int as u32, cfg.tail, cfg.pull, cfg.group); let more = launches_terms(cfg.tail, cfg.group); let last = launches_net(cfg.tail, cfg.pull, cfg.group); if table.len() + more.len() + last.len() + index::launches().len() + spheres::launches().len() + masks::launches().len() != K::ALL.len() { return bad(format!("LmoEngine::new: {} launches defined, {} names", table.len() + more.len() + last.len(), K::ALL.len())); }
         // the flow Terms has no tables: launches that read one do not exist there, to call one is an error
         if terms { table.retain(|t| !t.3.iter().any(|a| matches!(a, Ar::B(B::PosX | B::PosY | B::PosO | B::PosA)))); table.extend(more); }
         if net_flow { table.extend(last); table.retain(|t| !matches!(t.0, K::TMulRA | K::LinK) && !t.3.iter().any(|a| matches!(a, Ar::B(b) if GONE.contains(b)))); } // the list of TMulRA is another one here
         if cfg.index != Index::Terms { index::convert(cfg.index, &mut table)?; table.extend(index::launches()); }
+        if cfg.support == Support::Spheres { table.extend(spheres::launches()); } if cfg.masks() { masks::convert(&mut table)?; table.extend(masks::launches()); }
         let mut calls: Vec<Option<Call>> = K::ALL.iter().map(|_| None).collect(); for (k, name, size, args) in table { calls[k as usize] = Some(Call { k: core::create_kernel(prog.as_core(), name).map_err(ce)?, name, size, args, global: 0, local: 0 }); }
         let new_buf = |words: usize| unsafe { core::create_buffer::<_, u32>(rt.context().as_core(), core::MEM_READ_WRITE, words, None) }.map_err(ce);
         let buf = B::ALL.iter().map(|_| Ok((new_buf(1)?, 1))).collect::<Result<Vec<_>>>()?;
         let put_net = |w: &[f32]| { let mut o = 0; let more = merged(w); NET.iter().map(|&(_, l)| { o += l; &w[o - l..o] }).chain(more.iter().map(|v| &v[..])).map(|v| unsafe { core::create_buffer(rt.context().as_core(), core::MEM_READ_WRITE | core::MEM_COPY_HOST_PTR, v.len(), Some(v)) }.map_err(ce)).collect::<Result<Vec<_>>>() }; let net = [put_net(&p.near)?, put_net(&p.cold)?];
         let stats = LmoStats { buffers: buf.len() + 2 * Wt::ALL.len(), kernels: calls.iter().flatten().count(), ..Default::default() };
-        let mut s = Self { rt, cfg, buf, net, cold_net: false, calls, order: Order::default(), cnt: [1; Cnt::ALL.len()], dmax, n, sp, rrep, lists: AtomLists::default(), sup: Supports::default(), guard: None, kt: [12, 12, 12, 12, 12, 12, 12, 12, lmo_lists::KTR as u32], room: 2 * dmax, top: 0, part: 0, usual: 0, nren: 0, grow: false, homes: vec![], orbs: vec![], xs: Default::default(), n_xs: 0, slot: 0, good: false, it: 0, fresh_geometry: true, cf: 0.0, rho: vec![0.0; n], have_rho: false, ready: false, ixroom: 0, ixwords: 0, h_ready: false, ring: true, prof: None, t0: Instant::now(), h_xyz: vec![0.0; 4 * n], h_f: vec![0.0; 4 * n], h_dq: vec![0.0; n], h_nq: vec![0.0; n], f: vec![[0.0; 3]; n], stats, fenced: false, fence: vec![], slope: vec![], full: false, radius: vec![], frags: Default::default() };
+        // before E82: let mut s = Self { rt, cfg, buf, net, cold_net: false, calls, order: Order::default(), cnt: [1; Cnt::ALL.len()], dmax, n, sp, rrep, lists: AtomLists::default(), sup: Supports::default(), guard: None, kt: [12, 12, 12, 12, 12, 12, 12, 12, lmo_lists::KTR as u32], room: 2 * dmax, top: 0, part: 0, usual: 0, nren: 0, grow: false, homes: vec![], orbs: vec![], xs: Default::default(), n_xs: 0, slot: 0, good: false, it: 0, fresh_geometry: true, cf: 0.0, rho: vec![0.0; n], have_rho: false, ready: false, ixroom: 0, ixwords: 0, h_ready: false, ring: true, prof: None, t0: Instant::now(), h_xyz: vec![0.0; 4 * n], h_f: vec![0.0; 4 * n], h_dq: vec![0.0; n], h_nq: vec![0.0; n], f: vec![[0.0; 3]; n], stats, fenced: false, fence: vec![], slope: vec![], full: false, radius: vec![], frags: Default::default() };
+        let mut s = Self { rt, cfg, buf, net, cold_net: false, calls, order: Order::default(), cnt: [1; Cnt::ALL.len()], dmax, n, sp, rrep, lists: AtomLists::default(), sup: Supports::default(), guard: None, kt: [12, 12, 12, 12, 12, 12, 12, 12, lmo_lists::KTR as u32], room: 2 * dmax, top: 0, part: 0, usual: 0, nren: 0, grow: false, homes: vec![], orbs: vec![], xs: Default::default(), n_xs: 0, slot: 0, good: false, it: 0, fresh_geometry: true, cf: 0.0, rho: vec![0.0; n], have_rho: false, ready: false, ixroom: 0, ixwords: 0, h_ready: false, ring: true, prof: None, t0: Instant::now(), h_xyz: vec![0.0; 4 * n], h_f: vec![0.0; 4 * n], h_dq: vec![0.0; n], h_nq: vec![0.0; n], f: vec![[0.0; 3]; n], stats, fenced: false, fence: vec![], slope: vec![], full: false, radius: vec![], frags: Default::default(), mroom: [0; 9], mwords: [0; 2], sroom: 0, due: false, late: false, h_moved: vec![], h_lacks: vec![] };
         s.xs = std::array::from_fn(|_| x.to_vec()); s.cnt[Cnt::N as usize] = n; for i in 0..n { s.h_xyz[4 * i + 3] = u[s.sp[i]] as f32; }
         let at = |f: &dyn Fn(usize) -> f32| -> Vec<f32> { s.sp.iter().map(|&k| f(k)).collect() }; let (q0, onsite) = (at(&|k| VALENCE[k]), s.sp.iter().flat_map(|&k| on(k)).collect::<Vec<f32>>()); let th: Vec<f32> = s.sp.iter().flat_map(|&k| p.theta[4 * k..4 * k + 4].to_vec()).collect(); let (z, no): (Vec<u32>, Vec<u32>) = s.sp.iter().map(|&k| (k as u32, if k == 0 { 1 } else { 4 })).unzip();
         s.put(B::Q0, &q0)?; s.put(B::Onsite, &onsite)?; s.put(B::Th, &th)?; s.put(B::Species, &z)?; s.put(B::Norb, &no)?; s.put(B::Meta, &pk.meta)?; s.put(B::Parm, &pk.parm)?; s.put(B::Ctrl, &pk.ctrl)?; s.put(B::Roff, &roff)?; s.put(B::Rec, &rec)?; s.put(B::Gtab, &gtab)?;
@@ -478,24 +508,35 @@ impl LmoEngine {
         for (b, o) in [(B::OuP, &p.p), (B::OuF, &p.f), (B::OuX, &p.x), (B::OuU, &p.u), (B::OuD, &p.d), (B::Rout, &p.rout)] { self.put(b, o.as_flattened())?; } self.put(B::Unit, p.unit.as_flattened())?; self.put(B::Rstage, &p.stage)?; self.reserve(B::Dummy, 1)?; self.stats.part("lists: upload of the outputs", &mut t);
         // how many terms has each output?
         let size = |b: B| match b { B::OuP => p.p.len(), B::OuF => p.f.len(), B::OuX => p.x.len(), B::OuU => p.u.len(), _ => p.d.len() }; let mut at = vec![0usize]; for j in joins { at.push(at[at.len() - 1] + size(j.out)); } let nr = p.unit.len(); let all = at[8] + nr;
-        let (join, resid) = (join_args, residual_args);
+        // before E82: let (join, resid) = (join_args, residual_args);
+        let (join, resid) = (join_args, residual_args); let masks = self.masks(); // no term lists, lmo_masks.rs
         let mut host = vec![]; let mut host_r = vec![]; let num: Vec<u32> = if self.cfg.host_lists {
             let (xb, yb, ob) = (self.sup.x.blocks(), self.sup.y.blocks(), self.sup.o.blocks()); let mut n = Vec::with_capacity(all); for j in joins { let (o, b, w, x, y) = lmo_lists::sides(j.q, &p, &self.sup, &self.lists, [&xb, &yb, &ob, &hblk]); let (c, tm) = lmo_lists::join(o, b, w, x, y, nt); n.extend(c); host.push(tm); } let (c, tm) = lmo_lists::join_residual(&p, &self.sup, &self.order.cat, nt); n.extend(c); host_r = tm; n
-        } else { self.reserve(B::Num, all)?; self.reserve(B::First, 1)?; for (i, j) in joins.iter().enumerate() { if i < 2 && self.cfg.index.own() { if i == 1 { self.ix_host(at[1])?; } continue; }
-self.build(K::ListJoin, size(j.out), &join(j, at[i], 0))?; } self.build(K::ListResidual, nr, &resid(at[8], 0))?; self.read(B::Num, all)? }; self.stats.part("lists: count of the terms", &mut t);
-        let num = self.ix_once(num, &p, &at)?;
+        // before E82, two lines:
+        // } else { self.reserve(B::Num, all)?; self.reserve(B::First, 1)?; for (i, j) in joins.iter().enumerate() { if i < 2 && self.cfg.index.own() { if i == 1 { self.ix_host(at[1])?; } continue; }
+// self.build(K::ListJoin, size(j.out), &join(j, at[i], 0))?; } self.build(K::ListResidual, nr, &resid(at[8], 0))?; self.read(B::Num, all)? }; self.stats.part("lists: count of the terms", &mut t);
+        } else { self.reserve(B::Num, all)?; self.reserve(B::First, 1)?; if masks { self.mk_rooms_host(); } for (i, j) in joins.iter().enumerate() { if i < 2 && self.cfg.index.own() { if i == 1 { self.ix_host(at[1])?; } continue; }
+if masks { if i != 5 { self.mk_make(i, false, size(j.out), at[i])?; } continue; }
+self.build(K::ListJoin, size(j.out), &join(j, at[i], 0))?; } if masks { self.mk_make(8, false, nr, at[8])?; } else { self.build(K::ListResidual, nr, &resid(at[8], 0))?; } self.read(B::Num, all)? }; self.stats.part("lists: count of the terms", &mut t);
+        // before E82: let num = self.ix_once(num, &p, &at)?;
+        let mut num = self.ix_once(num, &p, &at)?; if masks { num[at[5]..at[6]].fill(0); } // list H does not exist
         // staged rows of H for well-filled rows, else its list
-        let row: usize = (0..self.n).map(|a| self.lists.h.row(a).len() * self.sup.ya.row(a).len()).sum(); let nh: usize = num[at[5]..at[6]].iter().map(|&v| v as usize).sum(); self.stats.h_by_list = nh < SHORT || (nh as f64) < HIT * row as f64; let skip = |j: &Join| j.q == 'H' && !self.stats.h_by_list;
-        let one = |i: usize| if i == 8 { lmo_lists::pack_residual(&num[at[8]..], &p.unit) } else if skip(&joins[i]) { Ok(Pack::default()) } else if i < 2 && self.cfg.index.own() { let n = &num[at[i]..at[i + 1]]; lmo_lists::pack_by(n, self.cfg.index.chunk(n.iter().map(|&v| v as usize).sum())) } else { lmo_lists::pack(&num[at[i]..at[i + 1]]) };
+        // before E82: let row: usize = (0..self.n).map(|a| self.lists.h.row(a).len() * self.sup.ya.row(a).len()).sum(); let nh: usize = num[at[5]..at[6]].iter().map(|&v| v as usize).sum(); self.stats.h_by_list = nh < SHORT || (nh as f64) < HIT * row as f64; let skip = |j: &Join| j.q == 'H' && !self.stats.h_by_list;
+        let row: usize = (0..self.n).map(|a| self.lists.h.row(a).len() * self.sup.ya.row(a).len()).sum(); let nh: usize = num[at[5]..at[6]].iter().map(|&v| v as usize).sum(); self.stats.h_by_list = !masks && (nh < SHORT || (nh as f64) < HIT * row as f64); let skip = |j: &Join| j.q == 'H' && !self.stats.h_by_list;
+        // before E82: let one = |i: usize| if i == 8 { lmo_lists::pack_residual(&num[at[8]..], &p.unit) } else if skip(&joins[i]) { Ok(Pack::default()) } else if i < 2 && self.cfg.index.own() { let n = &num[at[i]..at[i + 1]]; lmo_lists::pack_by(n, self.cfg.index.chunk(n.iter().map(|&v| v as usize).sum())) } else { lmo_lists::pack(&num[at[i]..at[i + 1]]) };
+        let one = |i: usize| if i == 8 { lmo_lists::pack_residual(&num[at[8]..], &p.unit) } else if skip(&joins[i]) { Ok(Pack::default()) } else if masks || i < 2 && self.cfg.index.own() { let n = &num[at[i]..at[i + 1]]; lmo_lists::pack_by(n, self.cfg.index.chunk(n.iter().map(|&v| v as usize).sum())) } else { lmo_lists::pack(&num[at[i]..at[i + 1]]) };
         let packs: Vec<Pack> = if nt > 1 { std::thread::scope(|s| { let h = s.spawn(|| [0, 1, 3, 5].map(&one)); let b = [2, 4, 6, 7, 8].map(&one); let [p, f, x, h] = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)); let [m, u, d, n, r] = b; [p, f, m, x, u, h, d, n, r].into_iter().collect::<Result<Vec<_>>>() })? } else { (0..9).map(one).collect::<Result<_>>()? }; self.stats.part("lists: division among work-groups", &mut t);
-        let packs = self.ix_lanes(packs, &num, &p, &at);
+        // before E82: let packs = self.ix_lanes(packs, &num, &p, &at);
+        let packs = self.ix_lanes(packs, &num, &p, &at); let packs = if masks { self.mk_lanes(packs, &num)? } else { packs };
         let mut first = Vec::with_capacity(all); for (i, k) in packs.iter().enumerate() { first.extend_from_slice(&k.first); first.resize(if i < 8 { at[i + 1] } else { all }, 0); } self.put(B::First, &first)?;
         for (j, k) in joins.iter().zip(&packs) { self.cnt[j.c as usize] = k.wg.len(); self.put(j.to[0], k.wg.as_flattened())?; self.put(j.to[1], k.it.as_flattened())?; self.put(j.to[2], k.un.as_flattened())?; }
         let r = &packs[8]; self.cnt[Cnt::LR as usize] = r.wg.len(); let rwg: Vec<u32> = r.wg.iter().flat_map(|g| { let c = p.unit[g[0] as usize][0] as usize; [g[0], g[1], p.first_stage[c], p.first_stage[c + 1] - p.first_stage[c]] }).collect(); self.put(B::Rwg, &rwg)?; self.put(B::Rit, r.it.as_flattened())?; self.put(B::Run, r.un.as_flattened())?; self.stats.terms = packs.iter().map(|k| k.terms).sum(); self.stats.part("lists: upload of the division", &mut t);
         if self.cfg.host_lists { for ((j, k), tm) in joins.iter().zip(&packs).zip(&host) { if k.terms > 0 { self.put(j.to[3], tm.as_flattened())?; } } self.put(B::Rct, host_r.as_flattened())?; }
-        else { for (i, (j, k)) in joins.iter().zip(&packs).enumerate() { if i < 2 && self.cfg.index.own() { continue; } if k.terms > 0 { self.reserve(j.to[3], 2 * k.terms)?; self.build(K::ListJoin, size(j.out), &join(j, at[i], 1))?; } } self.reserve(B::Rct, 4 * r.terms)?; self.build(K::ListResidual, nr, &resid(at[8], 1))?; }
+        // before E82: else { for (i, (j, k)) in joins.iter().zip(&packs).enumerate() { if i < 2 && self.cfg.index.own() { continue; } if k.terms > 0 { self.reserve(j.to[3], 2 * k.terms)?; self.build(K::ListJoin, size(j.out), &join(j, at[i], 1))?; } } self.reserve(B::Rct, 4 * r.terms)?; self.build(K::ListResidual, nr, &resid(at[8], 1))?; }
+        else if !masks { for (i, (j, k)) in joins.iter().zip(&packs).enumerate() { if i < 2 && self.cfg.index.own() { continue; } if k.terms > 0 { self.reserve(j.to[3], 2 * k.terms)?; self.build(K::ListJoin, size(j.out), &join(j, at[i], 1))?; } } self.reserve(B::Rct, 4 * r.terms)?; self.build(K::ListResidual, nr, &resid(at[8], 1))?; }
         if !self.stats.h_by_list { let turns: usize = self.sup.job.iter().map(|j| self.lists.h.row(j[0] as usize).len()).sum(); self.reserve(B::Slot, 16 * turns)?; self.build(K::ListSlots, 32 * self.sup.job.len(), &[B::Job, B::Ywork, B::Row, B::Col, B::Arow, B::Ablk, B::Slot].map(Ar::B))?; }
-        self.rt.queue().finish().map_err(map_ocl_err)?; self.stats.part("lists: writing the terms", &mut t); if self.cfg.check_lists && self.cfg.index.own() { let s = self.sup.clone(); self.ix_check(&s, &p, "lists of the host route")?; } Ok(())
+        // before E82: self.rt.queue().finish().map_err(map_ocl_err)?; self.stats.part("lists: writing the terms", &mut t); if self.cfg.check_lists && self.cfg.index.own() { let s = self.sup.clone(); self.ix_check(&s, &p, "lists of the host route")?; } Ok(())
+        self.rt.queue().finish().map_err(map_ocl_err)?; self.stats.part("lists: writing the terms", &mut t); if self.cfg.check_lists && self.cfg.index.own() { let s = self.sup.clone(); self.ix_check(&s, &p, "lists of the host route")?; if masks { let l = self.lists.clone(); self.mk_check(&l, &s, &p, "lists of the host route")?; } } Ok(())
     }
     /// Norms of the blocks of S and H on the host.
     fn norms(&mut self, k: K) -> Result<(Vec<f32>, Vec<f32>)> { self.run(k, &[])?; let v: Vec<f32> = self.read(B::Nrm, 2 * self.c(Cnt::Nb))?; Ok(v.chunks_exact(2).map(|q| (q[0], q[1])).unzip()) }
@@ -702,9 +743,11 @@ self.build(K::ListJoin, size(j.out), &join(j, at[i], 0))?; } self.build(K::ListR
         self.radius = (0..rows.n()).map(|g| self.cfg.fill * rows.row(g).iter().map(|&a| d2(&x[a as usize], &c[g])).fold(0.0, f64::max).sqrt() + 1e-3).collect();
         if self.cfg.fill_class { for r in &mut self.radius { *r = *CLASSES.iter().find(|&&k| k >= *r).ok_or_else(|| DftbError::InvalidInput(format!("LmoEngine: fill_class: radius {r} Å is above the largest class {CLASSES:?}")))?; } }
         use super::lmo_topology::{BOND, NONE}; let mut mol = vec![NONE; n]; let mut nm = 0; for i in 0..n { if mol[i] != NONE { continue; } let mut s = vec![i]; mol[i] = nm; while let Some(j) = s.pop() { let q = [x[j][0], x[j][1], x[j][2], 0.0]; for k in 0..n { if mol[k] == NONE && d2(&x[k], &q) < BOND * BOND { mol[k] = nm; s.push(k); } } } nm += 1; }
+        if self.cfg.support == Support::Spheres { let r = self.radius.clone(); self.put(B::Rad, &r)?; self.copy(B::Xyz, B::Xold, 4 * n)?; }
         let touched: Vec<Vec<u32>> = (0..rows.n()).map(|g| if self.cfg.fill_near { let mut v: Vec<u32> = rows.row(g).iter().map(|&a| mol[a as usize]).collect(); v.sort_unstable(); v.dedup(); v } else { vec![] }).collect(); let f = Rows::from_lists(&touched); self.put(B::Frow, &f.ptr)?; self.put(B::Fcol, &f.col)?; self.put(B::Mol, &mol)?;
         self.full = true; self.frags = (mol, touched); let mut had = 0; let mut k = 0; while self.missing(x)?.0 > 0 { let now = self.c(Cnt::Nx); if now == had || k == 20 { break; } had = now; self.grow = true; self.rebuild_at(x)?; k += 1; }
         self.check_full(x)?; let mut r = self.radius.clone(); r.sort_by(f64::total_cmp); log::info!("lmo_engine: lists by geometry after {k} rebuilds: {} blocks of C, {} in the numeric lists; radius median {:.1}, largest {:.1} Å; {nm} fragments", self.c(Cnt::Nx), rows.col.len(), r[r.len() / 2], r[r.len() - 1]);
+        if self.cfg.support == Support::Spheres { let q = |p: usize| r[(r.len() - 1) * p / 100]; log::info!("lmo_engine: spheres: radii [Å] at 10 / 25 / 50 / 75 / 90 / 99 %: {:.1} / {:.1} / {:.1} / {:.1} / {:.1} / {:.1}; {:.2} x the blocks of the numeric lists", q(10), q(25), q(50), q(75), q(90), q(99), self.c(Cnt::Nx) as f64 / rows.col.len() as f64); }
         self.copy(B::Qs, B::Nq, n)?; self.relax()?; self.copy(B::Qs, B::Nq, n)?; self.grow = true; self.rebuild_at(x)?; self.relax()?; self.nren = nren; self.restart()?; self.stats.cold_ms += t.elapsed().as_secs_f64() * 1e3; Ok(())
     }
     /// Weights f of the confinement for the present atom lists at `x`, on the host (E76, not optimized).
@@ -737,6 +780,7 @@ self.build(K::ListJoin, size(j.out), &join(j, at[i], 0))?; } self.build(K::ListR
     }
     /// Turned and extrapolated orbitals and charges, H0, S and gamma at `x`. The five last geometries are used only if they predict the positions twice as well as the last one alone.
     fn move_to(&mut self, x: &[[f64; 3]]) -> Result<()> {
+        if self.geo() { if std::mem::take(&mut self.due) { self.rebuild_at(x)?; } } else
         if !self.guard.as_ref().map_or_else(|| self.lists.complete(x), |g| g.complete(x)) { self.rebuild_at(x)?; } else if self.wants_room()? { self.stats.gain_rebuilds += 1; self.grow = true; self.rebuild_at(x)?; }
         let (mut a, mut b) = (0.0, 0.0); for i in 0..self.n { for k in 0..3 { let p: f64 = (0..5).map(|j| FIVE[j] * self.xs[j][i][k]).sum(); a += (x[i][k] - p).powi(2); b += (x[i][k] - self.xs[0][i][k]).powi(2); } }
         self.good = self.n_xs >= 5 && a < 0.25 * b; self.xs.rotate_right(1); self.xs[0].copy_from_slice(x); self.n_xs = (self.n_xs + 1).min(5); self.slot = (self.slot + 1) % 5; self.stats.predicted += self.good as usize;
@@ -750,14 +794,18 @@ self.build(K::ListJoin, size(j.out), &join(j, at[i], 0))?; } self.build(K::ListR
     pub fn step(&mut self) -> Result<&[[f64; 3]]> {
         if !self.ready { return bad("LmoEngine::step: no converged start, the engine failed before".into()); }
         let first = self.fresh_geometry; self.estep(if first { self.cfg.pushes } else { 0 })?; self.finish_electrons()?; self.density_and_forces()?;
-        self.stats.ms_launch = self.t0.elapsed().as_secs_f64() * 1e3; let q = self.rt.queue().as_core(); unsafe { core::enqueue_read_buffer(q, &self.buf[B::Ft as usize].0, false, 0, &mut self.h_f, NO_WAIT, NO_EVENT).map_err(ce)?; core::enqueue_read_buffer(q, &self.buf[B::Dq as usize].0, false, 0, &mut self.h_dq, NO_WAIT, NO_EVENT).map_err(ce)?; core::enqueue_read_buffer(q, &self.buf[B::Nq as usize].0, false, 0, &mut self.h_nq, NO_WAIT, NO_EVENT).map_err(ce)?; } core::finish(q).map_err(ce)?; self.stats.syncs += 1; self.stats.ms_all = self.t0.elapsed().as_secs_f64() * 1e3;
+        self.sp_watch()?; // support = Spheres: the test for the next rebuild, read with the forces
+        // before E82: self.stats.ms_launch = self.t0.elapsed().as_secs_f64() * 1e3; let q = self.rt.queue().as_core(); unsafe { core::enqueue_read_buffer(q, &self.buf[B::Ft as usize].0, false, 0, &mut self.h_f, NO_WAIT, NO_EVENT).map_err(ce)?; core::enqueue_read_buffer(q, &self.buf[B::Dq as usize].0, false, 0, &mut self.h_dq, NO_WAIT, NO_EVENT).map_err(ce)?; core::enqueue_read_buffer(q, &self.buf[B::Nq as usize].0, false, 0, &mut self.h_nq, NO_WAIT, NO_EVENT).map_err(ce)?; } core::finish(q).map_err(ce)?; self.stats.syncs += 1; self.stats.ms_all = self.t0.elapsed().as_secs_f64() * 1e3;
+        self.stats.ms_launch = self.t0.elapsed().as_secs_f64() * 1e3; let q = self.rt.queue().as_core(); if self.geo() { unsafe { core::enqueue_read_buffer(q, &self.buf[B::Moved as usize].0, false, 0, &mut self.h_moved, NO_WAIT, NO_EVENT).map_err(ce)?; core::enqueue_read_buffer(q, &self.buf[B::Lacks as usize].0, false, 0, &mut self.h_lacks, NO_WAIT, NO_EVENT).map_err(ce)?; } } unsafe { core::enqueue_read_buffer(q, &self.buf[B::Ft as usize].0, false, 0, &mut self.h_f, NO_WAIT, NO_EVENT).map_err(ce)?; core::enqueue_read_buffer(q, &self.buf[B::Dq as usize].0, false, 0, &mut self.h_dq, NO_WAIT, NO_EVENT).map_err(ce)?; core::enqueue_read_buffer(q, &self.buf[B::Nq as usize].0, false, 0, &mut self.h_nq, NO_WAIT, NO_EVENT).map_err(ce)?; } core::finish(q).map_err(ce)?; self.stats.syncs += 1; self.stats.ms_all = self.t0.elapsed().as_secs_f64() * 1e3;
         for i in 0..self.n { for k in 0..3 { self.f[i][k] = self.h_f[4 * i + k] as f64; } if !(self.f[i][0] + self.f[i][1] + self.f[i][2] + self.h_dq[i] as f64).is_finite() { self.ready = false; return bad(format!("LmoEngine: geometry {}: force on atom {i} is {:?}, charge {}, charge factor {:.2}, geometry predicted by the last five: {}", self.stats.geometries, self.f[i], self.h_dq[i], self.cf, self.good)); } }
+        if self.geo() { self.sp_moved(); }
         // charge factor: errors q - n that alternate from geometry to geometry mean too much, errors that stay mean too little (E48)
         let (mut rr, mut oo, mut ro) = (0.0, 0.0, 0.0); for i in 0..self.n { let r = (self.h_dq[i] - self.h_nq[i]) as f64; rr += r * r; oo += self.rho[i] * self.rho[i]; ro += r * self.rho[i]; self.rho[i] = r; }
         if self.have_rho && self.good && self.cfg.adapt > 0.0 { self.cf = (self.cf * (1.0 + self.cfg.adapt * ro / (rr * oo).sqrt().max(1e-30))).clamp(self.cfg.cf_range.0, self.cfg.cf_range.1); } self.have_rho = self.good; Ok(&self.f)
     }
     /// Next geometry, one electronic step, forces [eV/Å].
-    pub fn forces_at(&mut self, x: &[[f64; 3]]) -> Result<&[[f64; 3]]> { if x.len() != self.n { return bad(format!("LmoEngine::forces_at: {} positions for {} atoms", x.len(), self.n)); } if !self.ready { return bad("LmoEngine::forces_at: the engine failed before, make a new one".into()); } self.t0 = Instant::now(); if let Err(e) = self.move_to(x) { self.ready = false; return Err(e); } self.stats.geometries += 1; self.step() }
+    pub fn forces_at(&mut self, x: &[[f64; 3]]) -> Result<&[[f64; 3]]> { if x.len() != self.n { return bad(format!("LmoEngine::forces_at: {} positions for {} atoms", x.len(), self.n)); } if !self.ready { return bad("LmoEngine::forces_at: the engine failed before, make a new one".into()); } self.t0 = Instant::now(); if let Err(e) = self.move_to(x) { self.ready = false; return Err(e); } self.stats.geometries += 1; self.step()?; if self.late { self.sp_again(x)?; self.step()?; } Ok(&self.f) }
+    // before E82: pub fn forces_at(&mut self, x: &[[f64; 3]]) -> Result<&[[f64; 3]]> { if x.len() != self.n { return bad(format!("LmoEngine::forces_at: {} positions for {} atoms", x.len(), self.n)); } if !self.ready { return bad("LmoEngine::forces_at: the engine failed before, make a new one".into()); } self.t0 = Instant::now(); if let Err(e) = self.move_to(x) { self.ready = false; return Err(e); } self.stats.geometries += 1; self.step() }
     /// Energy [eV] of the last forces, from their density matrix. Reads matrices back, not for every geometry.
     pub fn energy(&mut self) -> Result<f64> {
         let (nb, n, nr) = (self.c(Cnt::Nb), self.n, self.c(Cnt::Nr)); let d: Vec<f32> = self.read(B::D, 16 * nb)?; let h: Vec<f32> = self.read(B::H0, 16 * nb)?;
