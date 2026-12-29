@@ -60,6 +60,7 @@ __kernel void ce_long(const uint cnt, GU nl, GU at, OU lg) { ITEM(cnt); if (nl[t
 // Atom lists by geometry (`fill`, E77): weight +1 for an atom inside the sphere of the group, -1 outside, in the place where ce_choose reads the energy; ball = (centre, radius), x as in rb_far. fr = fragments a group may use (fc[fr[g] .. fr[g + 1]]), none given = all. fresh = 1: blocks that C does not have, norms 0; more = margin added to the radius (atoms leave later than they enter)
 __kernel void ce_ball(const uint cnt, const int fresh, const float more, GU2 blk, __global const double4* restrict ball, __global const double4* restrict x, GU mol, GU fr, GU fc, __global float8* restrict w) {
     ITEM(cnt); const uint2 ga = blk[t]; const double4 b = ball[ga.x]; const float3 d = convert_float3(x[ga.y].xyz - b.xyz); const float r = (float)b.w + more; bool in = dot(d, d) <= r * r; // difference in f64: f32 coordinates of 2000 Å are rounded to 2e-4 Å if (in && fr[ga.x] < fr[ga.x + 1]) { in = false; for (uint k = fr[ga.x]; k < fr[ga.x + 1] && !in; ++k) in = fc[k] == mol[ga.y]; }
+    if (in && fr[ga.x] < fr[ga.x + 1]) { in = false; for (uint k = fr[ga.x]; k < fr[ga.x + 1] && !in; ++k) in = fc[k] == mol[ga.y]; } // E82: this test stood behind the comment of the line above and was never compiled (fill_near stopped in the check of the lists)
     float8 v = fresh ? (float8)(0.0f) : w[t]; v.s4 = in ? 1.0f : -1.0f; w[t] = v;
 }
 // The new rows of C, where every block comes from and the norms of its orbitals (rb_list, rb_from); keep[y] = new block of C or NONE afterwards

@@ -92,6 +92,7 @@ impl LmoEngine {
     }
     /// Neighbour lists and supports as the host route makes them from the weights that are on the device now: the reference of `check_lists` and `rebuild_stats`.
     pub(super) fn host_lists(&mut self, x: &[[f64; 3]], leave: f32) -> Result<(AtomLists, Supports)> {
+        if self.geo() { return self.sphere_lists(x); } // support = Spheres: the contract by its definition
         let v: Vec<f32> = self.read(B::Nrm, 2 * self.c(Cnt::Nb))?; let (s, h): (Vec<f32>, Vec<f32>) = v.chunks_exact(2).map(|q| (q[0], q[1])).unzip(); let wx: Vec<f32> = self.read(B::Wx, 8 * self.c(Cnt::Nx))?; let wy: Vec<f32> = self.read(B::Wy, 8 * self.c(Cnt::Ny))?;
         let wy = if leave < 0.0 { vec![0.0; wy.len()] } else { wy }; // leave < 0: every atom stays, none enters
         let (_, c, rows) = self.choose(&wx, &wy, leave); let l = AtomLists::new(&self.sp, x, self.cfg.rcut, &self.rrep, self.cfg.skin, self.cfg.threads)?; let (s, h) = (remap(&self.lists.h, &s, &l.h), remap(&self.lists.h, &h, &l.h)); let mut sup = Supports::new(Rows::from_lists(&rows), &c, &l.h, &s, &h, self.tol(), self.cfg.threads, false)?;
@@ -110,7 +111,8 @@ impl LmoEngine {
         if !wrong.is_empty() { return bad(format!("lmo_engine::compare_lists: rebuild {}: {}", self.stats.rebuilds, wrong.join("; "))); }
         let joins: &'static [Join; 8] = if self.net() { &JOINS_NET } else { &JOINS }; let num: Vec<u32> = self.read(B::Num, off[9])?; let first: Vec<u32> = self.read(B::First, off[9])?; let mut terms = 0u64;
         // other index than terms: P and F are compared as their kernels read them (lmo_index.rs)
-        let mut skip = skips.to_vec(); if self.cfg.index != Index::Terms { self.ix_check(s, &p, &format!("rebuild {}", self.stats.rebuilds))?; (skip[0], skip[1]) = (true, true); } let skips = &skip[..];
+        // before E82: let mut skip = skips.to_vec(); if self.cfg.index != Index::Terms { self.ix_check(s, &p, &format!("rebuild {}", self.stats.rebuilds))?; (skip[0], skip[1]) = (true, true); } let skips = &skip[..];
+        let mut skip = skips.to_vec(); if self.cfg.index != Index::Terms { self.ix_check(s, &p, &format!("rebuild {}", self.stats.rebuilds))?; (skip[0], skip[1]) = (true, true); } if self.masks() { self.mk_check(l, s, &p, &format!("rebuild {}", self.stats.rebuilds))?; skip.fill(true); } let skips = &skip[..];
         for i in 0..9 {
             if skips[i] { continue; } let r = i == 8; let (cap, per, tm) = if r { (WR / 16, 4, B::Rct) } else { (WF, 2, joins[i].to[3]) }; let (bw, bi, bu) = if r { (B::Rwg, B::Rit, B::Run) } else { (joins[i].to[0], joins[i].to[1], joins[i].to[2]) }; let name = if r { 'R' } else { joins[i].q }; let (num, first) = (&num[off[i]..off[i + 1]], &first[off[i]..off[i + 1]]); let nout = num.len();
             // division: every output once, its chunks one behind the other = its terms
