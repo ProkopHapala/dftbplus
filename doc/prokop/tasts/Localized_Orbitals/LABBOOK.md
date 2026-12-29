@@ -1645,6 +1645,100 @@ With factor 0.9 the margin keeps atoms of the numeric list that lie between 0.9 
 - **Reading:** the designs work in the engine, but for this fifth of a step the gain is 4 % per step and 3 - 8 % per rebuild. The gain per step is the lane order, which `order` gets alone. A cheaper rebuild needs the lists of the other products (0.5 - 0.7 ms at 3066 atoms), the list of the residual (0.3 - 0.4), the pair search (0.3 - 0.7) and the waits for the host.
 - **Not done:** 10 000 atoms and stacks in the engine; the other products; rebuilds on a path with spheres.
 
+### E82. The sphere contract in the whole engine: lists by geometry alone, no term lists, rebuild without idle device (2026-12-29)
+- **Question:** if every kernel relies on the spheres, and nothing in a rebuild is decided by energies or tolerances, how much cheaper is a rebuild, and does the whole path get faster than with today's numeric lists?
+- **Answer: the rebuild yes, the path no.** A rebuild takes 1.1 (stacks) to 1.9 times (largest ribbon) less device time than `numeric` (3066 atoms: 3.92 -> 2.44 ms, wall 4.4 -> 2.6). **But the step under `spheres` is slower than under `numeric`: device time x 1.2 in ribbons and x 2.4 - 2.7 in stacks**, because the spheres hold 1.33 - 1.36 (ribbons) and 2.2 - 2.35 times (stacks) as many blocks of C. That costs more than the cheaper and rarer rebuilds save: over 61 geometries of 0.1 or 0.2 Å ribbons of 3000 atoms and more are 1 - 6 % slower, stacks 1.8 - 2 times. `numeric` stays the default.
+- **Built (agent).** Switch `support=numeric|spheres` (`LmoConfig::support`), `numeric` unchanged and still available for comparison.
+  - (a) `lmo_spheres.rs`, `omm_spheres.cl`: centre = mean of the home atoms, one radius per group, fixed when the path starts from the supports of the numeric cold start; an atom enters inside the radius and leaves 0.5 Å beyond it; two groups form a pair when their spheres overlap. New lists when an unlisted atom gets deep into a sphere or an atom pair outside the lists comes within a cutoff; tested on the device in every geometry, one move ahead. Contradicting options stop with an error.
+  - (b) `lmo_masks.rs`, `omm_masks.cl`: every product finds its blocks through two bit masks per output (design C of E80/E81); no term list is made (`index=masks`, default with spheres; `index=terms` keeps the lists).
+  - (c) `lmo_resident.rs`: the host still needs four sets of sizes, but each read is queued without waiting and the device gets other work meanwhile; uploads do not wait; the pairs to watch stay on the device. `waits=1` = the old order, same lists.
+- **Where the time of the host went (3066 atoms, one rebuild 3.3 ms before (c)):** three reads 2.1 ms, mostly waiting for work that is needed anyway; sorting the cells 0.07; uploads 0.2 - 0.3; launches and arguments 0.7. After (c), three interleaved rounds, best quartile: 3.3 - 4.0 -> 2.7 - 3.0 ms. The host sort of the cells and the four waits stay: at most 0.25 ms is left there.
+
+**Full set (agent).** Rows N = `numeric`, T = `spheres index=terms`, M = `spheres` (masks). Three interleaved rounds, best round shown. Device = sum of the least time of every kernel; wall = 10 % quantile (steps) or best quartile (rebuilds). `*`: another compute program was on the GPU in all rounds of this number. Smooth = 0.02 Å, jump = 0.1 Å.
+
+| System | | smooth, device | smooth, wall | jump, device | jump, wall | forced rebuild, device | wall | blocks of C / N |
+|---|---|---|---|---|---|---|---|---|
+| ribbon 762 | N | 1.04* | 1.14* (1.32* with gain test) | 1.69* | 1.76* | 2.22* | 2.9* | 1 |
+| | T | 1.34 | 1.43* | 2.11* | 2.23* | 1.90 | 2.5* | 1.33 |
+| | M | 1.25 | 1.35 | 1.98 | 2.16 | 1.57 | 1.7 | 1.33 |
+| stack 812 | N | 0.74 | 0.81 (0.95) | 1.22 | 1.28 | 2.20 | 2.5 | 1 |
+| | T | 1.93 | 2.02 | 3.06 | 3.17 | 2.32 | 2.6 | 2.35 |
+| | M | 1.81 | 1.91 | 2.90 | 2.97 | 2.00 | 2.1 | 2.35 |
+| ribbon 3066 | N | 3.59 | 3.75 (4.31) | 6.06 | 6.30 | 3.92 | 4.4 | 1 |
+| | T | 4.89 | 5.18 | 7.94 | 8.31 | 3.38 | 3.9 | 1.36 |
+| | M | 4.44 | 4.65 | 7.25 | 7.44 | 2.44 | 2.6 | 1.36 |
+| stack 3248 | N | 2.43 | 2.55 (3.07) | 4.06 | 4.22 | 3.78 | 4.4 | 1 |
+| | T | 6.89 | 7.12 | 11.06 | 11.39 | 4.61 | 5.4 | 2.29 |
+| | M | 6.23 | 6.44 | 10.18 | 10.57 | 3.31 | 3.6 | 2.29 |
+| ribbon 10 234 | N | 11.75 | 12.22 (14.17) | 20.47 | 21.28 | 10.35 | 11.6 | 1 |
+| | T | 16.30 | 16.81 | 27.05 | 28.17 | 9.01 | 10.1 | 1.36 |
+| | M | 14.52 | 14.92 | 23.80 | 26.51 | 5.59 | 6.0 | 1.36 |
+| stack 10 005 | N | 7.62 | 7.94 (10.12) | 13.11 | 13.43 | 9.98 | 10.9 | 1 |
+| | T | 23.66 | 26.57 | 38.01 | 39.08 | 13.30 | 15.1 | 2.23 |
+| | M | 20.47 | 20.95 | 34.44 | 34.48 | 7.97 | 8.6 | 2.23 |
+
+`numeric` tests its supports in every second geometry (value in brackets); this test is not in its device sum.
+
+| 61 geometries | rebuilds 0.1 Å, N / T / M | total [ms] | rebuilds 0.2 Å | total [ms] | index data [MB] | all buffers [MB] |
+|---|---|---|---|---|---|---|
+| ribbon 762 | 4 / 0 / 0 | 185* / 145* / 152 | 5 / 0 / 0 | 142* / 149* / 159* | 19 / 20 / 5 | 183 / 202 / 140 |
+| stack 812 | 5 / 0 / 0 | 101 / 208 / 188 | 4 / 3 / 3 | 101 / 220 / 201 | 6 / 20 / 5 | 110 / 228 / 160 |
+| ribbon 3066 | 6 / 0 / 0 | 481 / 547 / 485 | 12 / 7 / 7 | 508 / 676 / 528 | 81 / 85 / 20 | 791 / 865 / 571 |
+| stack 3248 | 12 / 0 / 0 | 344 / 757 / 703 | 18 / 6 / 6 | 397 / 807 / 726 | 22 / 83 / 21 | 467 / 939 / 646 |
+| ribbon 10 234 | 9 / 0 / 0 | 1615 / 1894 / 1710 | 21 / 23 / 23 | 1758 / 2117 / 1827 | 269 / 281 / 67 | 2621 / 2874 / 1898 |
+| stack 10 005 | 20 / 0 / 0 | 1205 / 2652 / 2315 | 29 / 23 / 23 | 1365 / 2984 / 2579 | 90 / 280 / 77 | 1610 / 3025 / 2025 |
+
+- **Reading.**
+  - Masks against term lists, same spheres: step 5 - 14 % faster, rebuild 14 - 40 % cheaper, a quarter of the index data. That part of the design works.
+  - Spheres against numeric lists: the spheres are too full. One radius per group must reach the farthest atom of the longest orbital, and everything inside is stored. In ribbons the quarter with the largest spheres has radii of 11 - 29 Å, the median is 8.7. In stacks all spheres are small (median 6.7 - 7.0 Å) but still hold more than twice the blocks; probably atoms of the neighbouring molecules that carry no weight (not checked atom by atom).
+  - At 0.1 Å the spheres need no rebuild at all, the numeric lists 4 - 20. At 0.2 Å and 10 000 atoms both need 21 - 29: one atom pair anywhere is enough to ask for new lists, so the number grows with the system.
+  - Gain needs tighter spheres (tested separately, not part of this entry), or a path on which almost every geometry needs new lists.
+- **Limit of the residual with masks:** a unit may have 1024 products. Largest found: 80 - 86 in ribbons, 108 - 127 in stacks, almost independent of size (762 - 10 234 atoms). A larger unit stops with an error.
+- **Known cost:** the residual reads its masks 0.1 ms slower than its term list (3066 atoms, 513 against 414 µs, same spheres). Accepted, so that no term list is left.
+- **Checks (agent):**
+  - `numeric`: forces byte-identical to the binary before the milestone at 3066 atoms, default flow and sparse `net`.
+  - `check=1` (atoms and pairs by the plain definition on the host, all lists, every mask) at every rebuild: 378, 406, 812, 3066 atoms. Not run at 3248 and 10 000 atoms.
+  - Old against new order of the rebuild: forces byte-identical, 3066 atoms at 0.2 Å, and 406 atoms with a forced late repair.
+  - Masks against term lists: forces rms 4e-6 (378 atoms), 1.1e-5 (406), 8e-6 eV/Å (3066).
+  - Error against exact forces unchanged: 378 atoms 0.018 / 0.077 / 0.091, 406 atoms 0.022 / 0.122 / 0.203 eV/Å rms at 0.05 / 0.1 / 0.2 Å. Not measured for larger systems.
+  - No geometry of the full set was computed with lists that were too short; 270 runs, none failed.
+- **Coordinator repeated** for parts (a) and (b): byte-identity, contract, masks and rebuild checks at 762 and 406 atoms, and the device times of a rebuild.
+- **Open, in the 2.46 ms device time of a rebuild at 3066 atoms (nothing started):**
+  1. atoms that turn together, 195 µs (490 at 10 005): second neighbours through bonds, counted and written; it does not depend on the spheres and changes only when a distance crosses 1.9 Å, so it could be kept;
+  2. neighbour lists in one pass, 119 µs for both;
+  3. fusing the 12 prefix sums, 139 µs;
+  4. a fixed division among work-groups instead of packing by the number of products, 124 µs.
+- **Not explained:** single rebuilds of 9 - 15 ms on a path, with the old and the new order.
+- **Limits:** generated, oscillating paths; the radii come from a numeric cold start; other programs used the GPU at times (marked), and wall times of the same run differ by up to 50 % between rounds.
+- **Repeat:** `lmo_bench <system> params_one_s0.5.bin` (stacks `s0.35`) `<mio-1-1> seed=1 energy=0 extra=0` with N `flow=net near=8 settle=2 gain=1e-3`, T `support=spheres index=terms`, M `support=spheres`; `step=0.02 frames=60 renew=20`, `step=0.1` and `0.2 frames=60`; device times with `RUST_DFTB_PROF=evt` (`frames=30 renew=10`, jump steps `step=0.1 jumps=1`). Logs in `debug/omm_local/lab/m3/full/`, not committed.
+
+- **Checks of mine after part (c) and the full set (Claude):** forces of the default and of `numeric` byte-identical to the binary of 2026-12-28 on the final code (3066 atoms); old and new order of the rebuild give byte-identical forces on a 0.2 Å path (3066 atoms); contract and masks pass at every rebuild on the 406-atom stack. One spot check at 10 234 atoms (ribbon), with another job on the GPU: rebuild 13.5 (`numeric`) against 5.9 ms (`spheres`), step by least kernel times 13.0 against 16.0 ms; the agent's table has 10.35 / 5.59 and 11.75 (+ the look at the gain) / 14.52. The rest of the full-set table is the agent's.
+
+### E83. A sphere per orbital inside the bound of its group; the fragment as a limit of the sphere (2026-12-29, static, Python)
+- **Question (user):** the orbitals of a group sit on neighbouring sites, not on one centre. Keep a bound for the group (the "fragment") and give each orbital its own centre and sphere inside. Does that give a tighter support at the same accuracy?
+- **Why it matters:** E82: the step with spheres is slower because the spheres hold 1.33 - 1.36 (ribbons) and 2.2 - 2.35 (stacks) times the blocks of the numeric lists.
+- **Method (agent):** `scripts/LBO_ML/orbital_spheres_test.py` (`geo`, `acc`), on the harness of E69. One geometry per system: ribbon 378 atoms, stack of 7 guanine-cytosine pairs (203 atoms), silicon crystal 136 atoms for geometry only. Groups by a port of the engine's compact grouping. Force error = rms against exact forces with the best orbitals inside the support, no network (150 iterations ribbon, 300 stack; a few percent mean nothing). Cost = blocks per group relative to the numeric list at 1e-3.
+- **Result, cost / force error [eV/Å]:**
+
+| rule | ribbon | stack |
+|---|---|---|
+| numeric list 1e-3 (baseline) | 1.00 / 0.062 | 1.00 / 0.031 |
+| group sphere, engine's rule | 1.46 / 0.034 | 2.07 / 0.015 |
+| own sphere per orbital, united over the group | 1.44 / 0.036 | 2.44 / 0.006 |
+| group, smallest sphere around the listed atoms | 1.36 / 0.040 | 1.36 / 0.021 |
+| numeric list with the blocks of the group sphere | 1.46 / 0.016 | 2.07 / 0.0005 |
+| group sphere shrunk to the blocks of the baseline | 1.00 / 0.149 | 1.00 / 0.48 |
+| own spheres shrunk to the blocks of the baseline | 1.00 / 0.116 | 1.00 / 0.25 |
+| group sphere, atoms of the hydrogen-bonded pair only | - | 1.24 / 0.015 |
+| group sphere, atoms of the own molecule only | - | 1.09 / 0.57 |
+
+- **Answer: no for own spheres, yes for the fragment.** Own spheres save no blocks: the centres are shifted by 1.2 Å (median), but the group radius exceeds the largest own radius by 0.8 Å (ribbon) or nothing (stack). They would pay only with sparsity inside a block (atoms per orbital 32.5 against 43.8 on the ribbon). Limiting the sphere to the hydrogen-bonded pair takes the stack from 2.07 to 1.24 at the same error; the single molecule as fragment breaks it (lone pairs cut from the N-H across the hydrogen bond).
+- **A sphere is a worse support per block than the numeric list** (2 - 15x in force error at equal blocks); at equal error it needs about 1.2 (ribbon) and 1.9 (stack) times the blocks (agent's interpolation). Shrinking the radius by a quantile of the weight or a factor cuts near atoms that matter.
+- **Where the excess comes from:** far atoms of a few long orbitals and shape on the ribbon (radius by the farthest atom: median 5.4, 90 % 12.7 Å); neighbouring layers in the stack; shape in silicon (2.86 times the blocks; a box turned to the axes of the group 1.98). Grouping by nearest centres makes the ribbon worse and silicon better.
+- **Engine today (my runs, stacks of 406 / 812 atoms):** the option `fill_near` keeps every fragment that the numeric list of the group touches: 12 640 -> 10 696 and 25 906 -> 22 188 blocks (2.35 -> 2.0 times the numeric lists), step 1.12 -> 0.94 and 1.99 -> 1.51 ms. Too loose: the numeric lists touch the layers above and below. The engine's fragments on these stacks are the hydrogen-bonded pairs (14 fragments of 29 atoms), by the bond threshold, not by an explicit rule.
+- **Checked by me:** the rows of the table against the stored results (`debug/omm_local/spheres_py/acc.jsonl`). Not measured: dynamics, the network, time per step, other sizes, force errors in silicon, the turned box.
+- **Next:** `support=spheres` with the atoms limited to the fragments of the group's home atoms, measured on the stacks.
+
 ### Correction: relation to the earlier shadow method
 - The [report of 2026-12-23](../../reports/2026-12-23_shadow_md_carried_orbitals_gpu.md) already had ONE correction per geometry without SCC, and already used a bond-flow charge kernel `(1 + b L γ)⁻¹`. The bond model of E24 is therefore not new in this project.
 - It also measured the charge strength in silicon: 3.3, 5.1, 6.3 for 71, 279, 849 atoms. Our scalar α = 0.341 is stable only up to 2.9. **For large 3D systems use a smaller α (< 1/g) or the bond model.** Carbon molecules of up to 203 atoms stay below 2.9.

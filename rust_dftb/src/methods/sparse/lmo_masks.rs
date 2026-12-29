@@ -68,6 +68,11 @@ impl LmoEngine {
     }
 
     // ---- diagnostics ----
+    /// Units of the residual, most products of one, 99 % quantile, limit (MK_CHUNK x 16; a larger unit is an error of the rebuild). Reads the heads of all masks: slow, for benchmarks only.
+    pub fn largest_unit(&mut self) -> Result<Option<[usize; 4]>> {
+        let nw = self.c(Cnt::LR); if !self.masks() || nw == 0 { return Ok(None); } let wg: Vec<u32> = self.read(B::Rwg, 4 * nw)?; let (n, room) = (wg[4 * nw - 3] as usize, self.mroom[8]); let h: Vec<u32> = self.read(B::Rct, n * room)?;
+        let mut m: Vec<u32> = h.chunks_exact(room).map(|h| h[6]).collect(); m.sort_unstable(); Ok(Some([n, m[n - 1] as usize, m[(n - 1) * 99 / 100] as usize, 64 * WR / 16]))
+    }
     /// Lists K, X, U, D, N, R as the kernels read them, output by output, against a join on the host with the supports `s` and the lists `l`. Part of `check_lists`, slow.
     pub(super) fn mk_check(&mut self, l: &AtomLists, s: &Supports, p: &Plan, what: &str) -> Result<()> {
         if !self.masks() { return Ok(()); } let (xb, yb, ob, hb) = (s.x.blocks(), s.y.blocks(), s.o.blocks(), l.h.blocks()); let mut all = [0usize; 9];

@@ -8,6 +8,8 @@
 use super::*;
 use super::super::lmo_lists::{KTR, PIECE, WF, WR};
 use super::super::lmo_topology::{BOND, NONE, REACH, RPAIR};
+#[path = "lmo_resident.rs"]
+mod resident; // spheres with masks: the same launches in an order in which the device does not wait (E82)
 
 /// Atoms sorted by cell. `at[atom]` = (cell along the three axes, place in `order`), axes sorted by the extent of the molecule, the longest last; atoms of cell (a, b, c) = `order[start[k]..start[k + 1]]`, k = (a dim[1] + b) dim[2] + c, sorted by number.
 pub(super) struct Cells { pub width: f64, pub dim: [usize; 3], pub at: Vec<[u32; 4]>, pub start: Vec<u32>, pub order: Vec<u32> }
@@ -61,6 +63,7 @@ impl LmoEngine {
     /// `rebuild` with all lists made on the device. x = new positions. Terms are divided among work-groups as in `rebuild_gpu`.
     /// `same`: every group keeps its atoms; no residual, no weights, orbitals stay where they are, only the lists that follow from the geometry are new. The norms for the test of the pairs are needed unless all pairs are kept.
     pub(super) fn rebuild_cells(&mut self, x: &[[f64; 3]], leave: f32, same: bool) -> Result<()> {
+        if self.no_wait() { return self.rebuild_spheres(x); } // lmo_resident.rs, E82
         let leave = if same { -1.0 } else { leave }; let norms = !same || !self.cfg.all_pairs || self.cfg.check_lists || self.cfg.rebuild_stats;
         let geo = self.geo(); let norms = norms && !geo; // support = Spheres (lmo_spheres.rs): no weight, residual, energy or norm is made or read
         use {Ar::{B as M, F, I, L, U}, Bu as b}; let t = Instant::now(); let mut tp = t; let (n, g, net) = (self.n, self.c(Cnt::G), self.net()); let (nx0, ny0, eps) = (self.c(Cnt::Nx), self.c(Cnt::Ny), self.cfg.eps); let ws = |v: usize| U(v as u32); let half = |v: usize| (v + 1).div_ceil(2); let (skin, rcut) = (self.cfg.skin, self.cfg.rcut);
