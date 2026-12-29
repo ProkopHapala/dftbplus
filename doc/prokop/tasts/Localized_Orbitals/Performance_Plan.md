@@ -251,7 +251,7 @@ Wall time of one geometry [ms], three flows back to back, two passes (order reve
 - **New limit:** the flow refuses to start if the repulsion reaches beyond `rcut` (never with mio).
 - **Not done:** the size from which the wide atom kernel is used (5000 atoms) is a guess; stack timings rest on 8 geometries; three tests need exported data and were not run.
 
-### Rebuilds on the GPU (E68; `lmo_bench ... rebuild=gpu|host`, `rebuild_stats=1`, `check=1`)
+### Rebuilds on the GPU (E68; `lmo_bench ... rebuild=gpu|host`, `rebuild_stats=1`, `check=1`; default since E70: `gpu_cells`, see below)
 
 - **What triggers a rebuild:** only the neighbour-list test, and it is exact: 1 - 8 of 34 - 124 thousand watched pairs really come inside a cutoff. On the normal 0.02 Å path no rebuild in 60 - 100 geometries; with 0.04 Å steps one every 10 - 14 geometries, with 0.08 Å every 5 - 7.
 - **How much changes:** about 1 % of the entries, but in nearly every row (96 - 99.8 % of the groups), and block numbers shift. Patching does not pay; all lists are made anew on the GPU (count per row, prefix sum on the host, fill; bit matrices for unions and transposes; no global atomics).
@@ -262,6 +262,77 @@ Wall time of one geometry [ms], three flows back to back, two passes (order reve
 - **No missed neighbour:** each atom keeps a slack = least (distance - cutoff) over its watched pairs not in the list; atoms that moved less than half their slack need no test, the others are tested exactly in f64.
 - **Left:** the cold start still builds on the host (0.64 s at 10 005 atoms); bit matrices and neighbour search are O(N²) in memory and work (2 MB per matrix at 4000 groups); limits: 65 535 groups, 48 kB of local memory. Test paths: `debug/omm_local/big/rbp/`.
 - **Rule deviation by the agent:** in `lmo_engine.rs` two closures became shared functions, one loop moved into a function, a few lines were replaced instead of commented out; `LmoEngine::supports()` now returns `Result<Rows>` read from the GPU.
+
+### Rebuilds through cells of space (E70; `lmo_bench ... rebuild=gpu_cells|gpu|host`, default `gpu_cells`)
+
+Atoms and home atoms of the groups are sorted into cells of 3.38 Å on the host (0.2 ms at 10 234 atoms, 0.02 at 762); every search on the GPU reads only the cells around its owner. The dense route of E68 is `rebuild=gpu`.
+
+**Wall time of one rebuild** [ms], 20 rebuilds at a fixed geometry, both routes back to back, another program was using the GPU part of the time (undisturbed repeats shown; repeats under load were up to 10x slower in either route):
+
+| System | atoms | dense | cells | share of a geometry on 0.04 Å paths, dense -> cells |
+|---|---|---|---|---|
+| ribbon | 762 | 3.5 | 2.5 | 20 % -> 15 % |
+| ribbon | 3066 | 5.7 | 4.7 | 14 % -> 11 % |
+| ribbon | 10 234 | 16.0 | 13.8 | 10 % -> 9 % |
+| stack | 3248 | 5.6 | 5.0 | 20 % -> 20 % (first rebuild only, 9.2 -> 9.0 ms with the geometry) |
+| stack | 10 005 | 14.7 | 12.8 | 17 % -> 16 % (first rebuild only, 25.3 -> 24.3 ms) |
+
+**Device time by class** [ms], dense -> cells; exponent of growth from 762 to 10 234 atoms:
+
+| Class | 762 | 3066 | 10 234 | stack 3248 | stack 10 005 | exponent |
+|---|---|---|---|---|---|---|
+| geometry only (cells, neighbours, who covers which atoms) | 0.81 -> 0.65 | 1.30 -> 0.85 | 3.13 -> 1.75 | 1.48 -> 1.39 | 3.60 -> 2.67 | 0.52 -> 0.38 |
+| numeric tests (residual, weights, tolerance of pairs) | 0.50 -> 0.59 | 1.19 -> 1.50 | 5.19 -> 5.34 | 1.25 -> 1.65 | 6.04 -> 5.34 | 0.90 -> 0.85 |
+| writing out the products (term lists) | 1.93 -> 1.00 | 2.82 -> 1.88 | 6.57 -> 5.36 | 2.34 -> 1.34 | 4.61 -> 3.18 | 0.47 -> 0.65 |
+| transfers | 0.04 -> 0.03 | 0.09 -> 0.07 | 0.22 -> 0.17 | 0.10 -> 0.08 | 0.30 -> 0.29 | 0.62 -> 0.61 |
+| sum | 3.29 -> 2.29 | 5.44 -> 4.32 | 15.2 -> 12.7 | 5.18 -> 4.50 | 14.7 -> 11.5 | |
+| for scale: one pass over a term list (`ot_project`) | 0.04 | 0.13 | 0.41 | 0.07 | | |
+| search for touching groups alone, boxes (boxes and spheres) | 0.013 (0.014) | 0.021 (0.023) | 0.099 (0.117) | 0.039 (0.042) | 0.119 (0.135) | |
+
+- **Largest kernels at 10 234 atoms** [µs]: `ce_pairs` 2628, `ce_join` 2532, `rb_residual_y` 1989, `tl_residual` 1384, `ce_close` 605.
+- **Where cells lose:** the pair search with tolerance test is dearer than the dense one at 762, 3066 and 3248 atoms (0.35 against 0.28, 0.73 against 0.44, 0.96 against 0.56 ms). The gain there comes from writing out the products and from the transposed tables.
+- **Memory:** the dense route keeps about 39 MB of bit tables at 10 000 atoms, 350 MB at 30 000 and 3.9 GB at 100 000 (scaled as N²). The cell route has none of them. What remains proportional to N per group belongs to the few groups with orbitals far apart: bitmaps of 0.375 B per atom in local memory, so the route stops with an error at about 80 000 atoms (estimate).
+- **Term lists:** 47 million terms = 373 MB (472 with R) at 10 234 atoms. Runs of consecutive blocks exist only in F, P, N and H and save nothing in total.
+
+### Compact groups and rebuilds of the contacts only (E72, E73; `lmo_bench ... near=8 members=k all_pairs=1`, all off by default)
+
+Device times [ms], smallest of 2 - 3 interleaved repeats; the GPU was 70 - 99 % busy with other programs. Rebuild times repeated within about 5 %; times of a geometry above 3000 atoms scattered by up to 40 %, there compare the numbers of terms. Path of 10 234 atoms cut to 34 geometries. `n8` = `near=8`, `m0` = `members=0` (atoms never renewed), `all` = `all_pairs=1`.
+
+| System | variant | geometry | rebuild: geometric | numeric | terms | sum | pairs j >= g | blocks of C | terms [M] |
+|---|---|---|---|---|---|---|---|---|---|
+| ribbon 762 | today | 1.13 | 0.65 | 0.59 | 0.99 | 2.28 | 9 703 | 21 625 | 4.83 |
+| | n8 | 1.13 | 0.64 | 0.59 | 0.98 | 2.27 | 9 713 | 21 565 | 4.80 |
+| | m0 | 1.05 | 0.63 | 0.37 | 0.93 | 1.98 | 9 175 | 19 976 | 4.24 |
+| | all | 1.24 | 0.66 | 0.40 | 1.09 | 2.20 | 13 514 | 21 545 | 5.52 |
+| | m0 all | 1.15 | 0.64 | 0.15 | 1.02 | 1.85 | 12 683 | 19 775 | 4.78 |
+| ribbon 3066 | today | 4.22 | 0.85 | 1.49 | 1.85 | 4.29 | 41 927 | 90 888 | 21.2 |
+| | n8 | 4.37 | 0.77 | 1.46 | 1.80 | 4.12 | 42 363 | 90 898 | 21.3 |
+| | m0 | 3.97 | 0.82 | 0.71 | 1.61 | 3.23 | 39 192 | 82 432 | 18.1 |
+| | all | 5.37 | 0.88 | 1.23 | 2.20 | 4.40 | 58 989 | 90 064 | 24.3 |
+| | m0 all | 4.37 | 0.83 | 0.31 | 1.93 | 3.16 | 54 651 | 81 166 | 20.4 |
+| ribbon 10 234 | today | 14.9 | 1.73 | 5.08 | 5.23 | 12.3 | 138 410 | 295 187 | 67.5 |
+| | n8 | 15.3 | 1.45 | 4.45 | 5.07 | 11.6 | 139 726 | 296 024 | 67.9 |
+| | m0 | 14.4 | 1.67 | 2.67 | 4.97 | 9.5 | 132 288 | 274 799 | 60.3 |
+| | all | 17.6 | 1.94 | 4.75 | 6.36 | 13.2 | 192 366 | 292 572 | 76.7 |
+| | m0 all | 17.1 | 1.89 | 1.19 | 5.47 | 8.8 | 183 168 | 271 058 | 68.1 |
+| stack 3248 | today | 2.60 | 1.39 | 1.65 | 1.35 | 4.50 | 28 833 | 47 901 | 11.5 |
+| | n8 | 2.58 | 1.22 | 1.43 | 1.24 | 4.00 | 28 670 | 47 742 | 11.4 |
+| | m0 | 2.41 | 1.36 | 0.97 | 1.26 | 3.69 | 28 145 | 43 134 | 10.1 |
+| | all | 3.42 | 1.33 | 1.31 | 1.75 | 4.50 | 60 079 | 47 972 | 17.2 |
+| | m0 all | 3.20 | 1.31 | 0.33 | 1.66 | 3.40 | 58 751 | 43 296 | 15.4 |
+| stack 10 005 | today | 7.59 | 2.83 | 5.69 | 3.18 | 12.1 | 91 375 | 154 608 | 37.6 |
+| | n8 | 8.19 | 2.15 | 4.72 | 2.97 | 10.2 | 90 432 | 154 334 | 37.5 |
+| | m0 | 8.37 | 2.62 | 2.84 | 3.04 | 8.8 | 90 089 | 145 224 | 34.8 |
+| | all | 12.9 | 2.78 | 5.43 | 4.99 | 13.9 | 189 568 | 154 518 | 55.8 |
+| | m0 all | 13.0 | 2.68 | 1.00 | 4.51 | 8.5 | 187 461 | 144 951 | 52.3 |
+
+Terms here are all lists as counted by the engine, including those of the network. Part of the faster geometry with `m0` comes from supports that no longer grow.
+
+**Consequences:**
+- `near=8` should become the default: nothing is lost, rebuilds get cheaper, bounding volumes become possible.
+- The tolerance test of the pairs stays. With `m0`, dropping it saves 0.1 - 0.7 ms per rebuild (the longer term lists eat most of the 0.2 - 1.8 ms of numeric work), but costs 0.1 - 5 ms at every geometry.
+- Renewing only the contacts saves about 2 % of the total time and can run away. Not worth it as a fixed schedule.
+- With renewed atoms, the terms (43 % of a rebuild on ribbons) and the numeric tests (35 - 41 % at 3066 and 10 234 atoms) are what is left; the geometric part is 14 - 20 % there.
 
 Known O(N²) parts (old flow; none of the stored ones remains in the flow `net`):
 
@@ -281,7 +352,7 @@ Rule for all runs: estimate memory first, grow by at most 2x per step, run insid
 |---|---|---|---|
 | A | Kernel lab: counters, term lists, parallel reduction, fusion for projection, right-multiplication, pair product, density; integrated engine `lmo_terms.py`, `omm_terms.cl` | agent | done, E64: 1.7 - 2.3x per geometry |
 | B | Rust timing driver `lmo_bench`, harness cross-check, size ramp to 10 000 atoms | agent | done, E63; results in section 6 |
-| B2 | Stability after a Lewis start on stacks; needs the cold-start weights or a new training | | open, decision of the user |
+| B2 | Stability after a Lewis start on stacks; ~~needs the cold-start weights or a new training~~ no training needed for the paths with intact bonds, see below | agent | cause found, E74; option `gain`, off, decision of the user |
 | B3 | New lists and supports: already in Rust (2 threads), but 0.6 - 0.9 s at 10 000 atoms = 15 - 20 geometries. Target: below one geometry. Steps: drop the dense tables (A), profile `Supports::new`, release build without debug assertions, then GPU if still needed | after A | partly, E66: 808 -> 200 - 270 ms at 10 000 atoms; still about 9 geometries |
 | C | Network kernels, Coulomb loops, assembly, forces, fusions (`lmo_net.py`, `omm_net.cl`) | agent | done, E65: 3.1 - 4.7x per geometry against the old flow |
 | C2 | Second-round kernels into the Rust engine; choose between overlapping kernels; drop the matrix gamma | agent | done, E67: 11.7 ms at 10 234 atoms, 2.4 - 3.4x against old; `flow=net`, not the default |
@@ -290,3 +361,5 @@ Rule for all runs: estimate memory first, grow by at most 2x per step, run insid
 | E | Batches of molecules (section 5) | after D | open |
 | F | Coulomb with cutoff | separate task | deferred |
 | G | Shorter orbitals with a network trained for them | needs training | deferred |
+
+**B2, result (E74).** The NaN of the stacks came from supports that were too old: they were renewed only when atoms had moved by the skin. With `gain=1e-3` the engine looks at every 2nd geometry whether an orbital wants an atom outside its support and then renews the supports. All stacks with intact bonds (406 - 10 005 atoms) then run to the end of their paths, up to 300 geometries. Cost: about 6 - 7 % of the device time of a geometry at 3000 - 10 000 atoms, 13 % at 400; ribbons unchanged. Force error against exact forces with it: 0.005 eV/Å at 0.02 Å steps, 0.015 at 0.04 Å (406 atoms). `settle=2` (E75) also settles the supports once after the cold start: ribbon 378 from 0.0065 to 0.0038 eV/Å, 4 - 5 % more blocks at 3000 - 10 000 atoms, 0.06 - 0.3 s once. It does not replace `gain`. Both off, decision of the user. Paths that squeeze bonds until the gap closes (`.x4`, L2.5, L3, 345.L2) still fail; do not use them as stability tests.

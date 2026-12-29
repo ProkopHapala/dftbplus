@@ -9,7 +9,8 @@ Goal: relax the geometry of gapped molecules by minimizing the DFTB energy direc
 - **[`Performance_Plan.md`](Performance_Plan.md): measurement rules, where the device time goes, kernel design with term lists, batches, large systems; current work.**
 - **[`LABBOOK.md`](LABBOOK.md): every experiment, hypothesis, result and withdrawn conclusion. Start here.**
 - **[`Review_Brief_4.md`](Review_Brief_4.md): short summary for an outside reviewer (E35–E45), with questions and a reading list.**
-- **[`Bounding_Volumes_Design.md`](Bounding_Volumes_Design.md): orbitals confined to spheres with a radius per orbital, used as broad phase for the lists; measurements, reflection, proposed storage and plan (2026-12-28).**
+- **[`Bounding_Volumes_Design.md`](Bounding_Volumes_Design.md): orbitals confined to spheres with a radius per orbital, used as broad phase for the lists; measurements, reflection, proposed storage and plan (2026-12-28). Section 0: big picture and state; section 8: products without written-out lists.**
+- **[`Benchmark_Profile.md`](Benchmark_Profile.md): what a step and a list rebuild cost, kernel by purpose, at 3000 and 10 000 atoms; what the benchmark numbers include and where they mislead (2026-12-29).**
 - **[`IDEAS.md`](IDEAS.md): ranked ideas for a better first step and a faster code.**
 - This file: the decision, the stages, and what must hold before each next stage.
 - **[`Plan_Kernels_and_Direct_C.md`](Plan_Kernels_and_Direct_C.md): current work plan** (fewer and fuller kernels; network returns orthogonal orbitals).

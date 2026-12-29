@@ -38,6 +38,25 @@ DFTB+ fork: upstream Fortran reference (`src/dftbp/`) + from-scratch Rust reimpl
 - **Debug prints are gated, not deleted** (`log` macros/`RUST_LOG` or a `VERBOSE` const). Long runs print unbuffered progress. Every error/panic carries where + what + all relevant values.
 - **Performance:** correctness → debuggability → performance, but designed for speed from the start; see `doc/prokop/AGENTS/guidelines/efficiency.md` (12 rules: three-tier data lifetime, no hot-loop allocation, verify library internals, benchmark `--release`, exploit structure, analytic derivatives, check units, warm starts).
 
+## Fast development first, costly tests only on request (USER-stated 2026-12-29; all sub-projects)
+
+- **The measure is the cost of a run, not the size of the system.** A run in the debugging loop takes seconds, rarely up to 1 minute. A large molecule that runs in seconds is fine. One change → one quick check.
+- **Costly tests belong at the end, not in every cycle:** a whole matrix of systems and variants, size ramps, a full test suite, anything that takes minutes. Iterate on one quick case; run the full set once when the code is settled.
+- **Long or heavy jobs only when the USER asks:** trainings, runs of many minutes, anything near the memory limits (see the memory rule).
+- **If a result may depend on size, check it on one large case** when the work is settled, and say which sizes were and were not measured.
+- **Delegated agents inherit this.** A brief names the small development case, a time budget, and asks for an early hand-back with the first decisive number; scope is not widened while an agent runs.
+- **No silent long work:** after about 15 minutes without a result to show, report the interim state and what is still running.
+
+## Reporting to the user (USER-stated 2026-12-29)
+
+- **Assume the user has read nothing:** not the code, not the `.md` files you wrote, barely the conversation. Every report must stand on its own.
+- **Answer first:** did it improve on the previous method (speed, accuracy, memory)? Yes or no, by how much, against which baseline. If not, say why not.
+- **Clear hierarchy:** goal → question of each experiment → answer → evidence → what follows from it. Not a flat list of findings.
+- **Give context and background in a sentence or two** before the numbers: what the method did before, what was changed, what was expected.
+- **For every experiment state the question it answers** and the baseline it is compared with. A number without its baseline is not a result.
+- **Be concise:** no option names, file names, experiment numbers or check lists unless the user needs them to decide; explain any label you do use.
+- **Separate what you verified yourself, what an agent reported, and what was not measured.**
+
 ## Repo policy — details: §10 (`CODEMAP.md` is the router)
 
 - `debug/` — all debug artifacts; **never commit** (gitignored). `scripts/` — kept reusable scripts only. `doc/prokop/tasts/<task>/` — specs only, no artifacts. `tests/` — reference data only; regeneration scratch goes in a gitignored `work/` subdir. **Crate sanity:** no `debug/`, `work/`, or generated artifacts inside `rust_dftb/` — reference data → top-level `tests/`, artifacts → top-level `debug/`. Update `OVERVIEW_Roadmap.md` when status changes.

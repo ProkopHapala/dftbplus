@@ -18,6 +18,8 @@ Run (SK_DIR = mio-1-1; DEV = cpu (default) or cuda; cuda only through the lock f
   python3 slaved_tail_test.py terms <system,...> <core eps,...>            length of the term lists
   python3 slaved_tail_test.py widths <system,...> <eps,...>              radii of the supports against orbital energy
   python3 slaved_tail_test.py crossing <system> <core,...> [n=12]           jumps of the error when atoms enter or leave the supports
+  python3 slaved_tail_test.py broad <system,...> <eps,...>                 candidate pairs of groups from bounding spheres and boxes against the true contacts
+  python3 slaved_tail_test.py member <system> <small|large|away> [n=150] [budget=50]   (away: small plus a steady collective deformation that ends 1 Å from the start) how the atom lists, centres and contacts change along a path (repeat until all geometries are done)
   python3 slaved_tail_test.py grouping <system,...> <core eps,...>         padding by the groups of 4
   python3 slaved_tail_test.py table <static|path>                           averages of everything stored so far
 Results are appended as npz to debug/omm_local/tails."""
@@ -483,6 +485,66 @@ def crossing(name, cores, n=12, first=30):
         E, F, x, e, a = zip(*R[c]); F = torch.stack(F); rms = F.pow(2).sum((1, 2)).div(F.shape[1]).sqrt(); d = F[1:] - F[:-1]; dr = d.pow(2).sum((1, 2)).div(F.shape[1]).sqrt(); da = d.norm(dim=-1).amax(1); dE = np.abs(np.diff(E)); print(f'  {name} {lab_(c):12s} atoms {np.mean(a):5.1f}, entering or leaving per orbital and geometry {np.mean(x[1:]):.2f} | force error {float(rms.mean()):.4f} eV/Å | its change per geometry: rms median {float(dr.median()):.4f}, largest {float(dr.max()):.4f}; one atom largest {float(da.max()):.4f} | energy error {np.mean(E):.3f} meV/atom, change median {np.median(dE):.4f}, largest {dE.max():.4f} | gradient left {max(e):.0e}', flush=True)
 
 
+RCLASS = (4, 6, 8, 11, 15, 20, 25, 30, 40)                               # radius classes of the broad phase in Å; above 11 only as far as needed
+def boxes(X, x, rng):
+    """Pairs of groups whose axis-aligned boxes around their atoms (X [N, G], x [N, 3]) are nearer than rng."""
+    lo, hi = (torch.where(X[..., None], x[:, None], s * 1e9) for s in (1, -1)); lo, hi = lo.amin(0), hi.amax(0); return torch.maximum(lo[:, None] - hi[None], lo[None] - hi[:, None]).clamp(min=0).norm(dim=-1) < rng
+
+
+class Contacts:
+    """Which groups touch at one geometry: true contacts of the engine and candidates from bounding volumes. gr: list of arrays of orbitals (fixed groups)."""
+    def __init__(self, p, gr):
+        b = p['b']; N = b.N; self.p, self.gr = p, gr; bn = lambda M: M[0].reshape(N, 4, N, 4).pow(2).sum((1, 3)).sqrt(); self.s, self.h = bn(b.S), bn(b.hscc(p['dq'])[0]); d = b.r[0]; on = (self.s > 0) | (self.h > 0); self.adj = ((on if SIH else d < 5.35) | (d < 1e-6)).to(f8); self.rng = float(d[self.adj > 0].max()) if SIH else 5.35; self.c, self.w = (q[0] for q in centres(p)); self.x = p['x'][0]; m = self.c.shape[0]; self.o = torch.zeros(m, len(gr), dtype=f8, device=d.device); self.o[torch.tensor(np.concatenate(gr)), torch.tensor(np.repeat(np.arange(len(gr)), [len(g) for g in gr]))] = 1
+    def lists(self, k):
+        """k [N, m]: atoms of every orbital. Returns X [N, G], centre, radius, and the contact matrices [G, G]: kept (overlap or coupling above the tolerance, as terms()), share (X_g meets the atoms that H, S reach from X_h), sphere, box, both, classes."""
+        X = ((k.to(f8) @ self.o) > 0); Xf = X.to(f8); share = (Xf.mT @ self.adj @ Xf) > 0; c = ((self.p['C0'][0]**2).reshape(k.shape[0], 4, -1).sum(1) * k).sqrt(); v = (torch.maximum(c.mT @ (self.s @ c), c.mT @ (self.h @ c) / 10) > 3e-4).to(f8); kept = share & ((self.o.mT @ v @ self.o) > 0) | torch.eye(X.shape[1], dtype=torch.bool, device=X.device)
+        cg = (self.o.mT @ self.c) / self.o.sum(0)[:, None]; R = torch.where(X, torch.cdist(self.x, cg), 0.0).amax(0); d = torch.cdist(cg, cg); cl = torch.tensor(RCLASS, dtype=f8, device=d.device); Rc = cl[torch.searchsorted(cl, R.clamp(max=RCLASS[-1]))]; sph = d < R[:, None] + R + self.rng; box = boxes(X, self.x, self.rng)
+        assert not bool((share & ~(sph & box)).any()), 'a bounding volume misses a contact'
+        return X, cg, R, dict(kept=kept, share=share, sphere=sph, box=box, both=sph & box, classes=d < Rc[:, None] + Rc + self.rng)
+
+
+def fixed_groups(K, occ): m = occ.shape[1]; return [q[q < m].cpu().numpy() for q in groups(K, occ)[0] if bool((q < m).any())]
+
+
+def broad(systems, cores):
+    """False candidates of a broad phase with bounding spheres or boxes around today's atom lists."""
+    sk = T.tables('mio', f8)
+    for name in systems:
+        p = problem(name, sk)
+        for ec in cores:
+          for how in ('engine', 'edge first'):                             # grouping
+            K = p['core'](ec); m_ = p['occ'].shape[1]; gr = fixed_groups(K, p['occ']) if how == 'engine' else [g[g < m_].cpu().numpy() for g in edge_groups(centres(p)[0], p['occ'], K)[0] if bool((g < m_).any())]; ct = Contacts(p, gr); X, cg, R, q = ct.lists(at4(K)[0] > 0); G = len(gr); q['box turned'] = sum(boxes(X, ct.x @ torch.linalg.qr(torch.tensor(np.random.default_rng(s).normal(size=(3, 3)), device=DEV))[0], ct.rng).to(f8) for s in range(6)) / 6; n = {a: float(v.sum()) / G for a, v in q.items()}; h = np.histogram(R.cpu(), bins=(0,) + RCLASS)[0]; far = torch.cdist(cg, cg).max()
+            print(f'  {name} eps {ec:.0e}, grouping {how}: {G} groups of {float(X.sum()) / G:.1f} atoms, system {float(far):.0f} Å long | radius 10/50/90 %/max {"/".join(f"{float(v):.1f}" for v in [R.quantile(.1), R.median(), R.quantile(.9), R.max()])} Å, in classes {" ".join(f"{r}:{int(c)}" for r, c in zip(RCLASS, h) if c)} | partners per group: ' + ', '.join(f'{a} {v:.1f}' for a, v in n.items()) + f' (all {G}) | candidates per kept pair: ' + ', '.join(f'{a} {n[a] / n["kept"]:.2f}' for a in n if a != 'kept') + ' | per sharing pair: ' + ', '.join(f'{a} {n[a] / n["share"]:.2f}' for a in ('sphere', 'box', 'box turned', 'both', 'classes')), flush=True)
+
+
+def member(name, kind, n=150, budget=50., cores=(1e-3, 1e-4)):
+    """Membership along a path with exact orbitals at every geometry, groups fixed at the start: atoms entering or leaving, moves of the centres, changes of the contacts. Works in slices of `budget` seconds, stored in member_*.pt; prints when all geometries are done."""
+    from bench_two import path as walk; t0 = time.time(); sk = T.tables('mio', f8); fn = f'{OUT}/member_{"sih_" if SIH else ""}{name}_{kind}.pt'; m = system(name)[0]; xs = np.array(walk(m['x'], 'small' if kind == 'away' else kind, n)); g_ = np.random.default_rng(11); y_ = (m['x'] - m['x'].mean(0)) / np.ptp(m['x'], axis=0).max(); D_ = y_ @ g_.normal(size=(3, 3)) + np.einsum('na,nb,kab->nk', y_, y_, g_.normal(size=(3, 3, 3))); D_ = D_ - D_.mean(0); xs = xs + (np.arange(n) / (n - 1))[:, None, None] * D_ / np.linalg.norm(D_, axis=1).max() if kind == 'away' else xs; st = torch.load(fn, weights_only=False, map_location=DEV) if os.path.exists(fn) else None; z = torch.tensor(m['z'])[None].to(DEV)
+    if st is None: st = dict(k=0, R={ec: [] for ec in cores})
+    while st['k'] < n and time.time() - t0 < budget:
+        k = st['k']; x = torch.tensor(xs[k])[None].to(DEV); b = D.Batch(sk, z, x); C, _ = b.exact(tol=1e-6, dq=st.get('dq')); occ = torch.ones(1, C.shape[2], dtype=f8, device=DEV)
+        C0 = L.localize(b, C, torch.tensor(m['lewis']).to(DEV)[None].double() if k == 0 else L.rotate(st['C0'], L.local_rotation_fast(st['x'], x, b.real, st['r0'])), occ); p = dict(b=b, z=z, x=x, C0=C0, occ=occ, dq=b.dq, C=C); w = criterion(p)[0][0]; main = b.atoms(C0**2)[0].topk(2, dim=0).indices
+        if k == 0: st['r0'] = b.r; st['w0'] = centres(p)[1]
+        for ec in cores:
+            u = (w > ec).scatter(0, main, True); r = st['R'][ec]
+            if not r: st['gr', ec] = fixed_groups(ao4(u[None], b, occ), occ); st['u0', ec] = u; st['h', ec] = u
+            hy = (st['h', ec] & (w > ec / 3)) | u; ct = Contacts(p, st['gr', ec]); X, cg, Rg, q = ct.lists(u); _, cf, Rf, qf = ct.lists(st['u0', ec]); o = dict(n=float(u.sum()), kept=q['kept'], share=q['share'], sphere=q['sphere'], fkept=qf['kept'], fshare=qf['share'], fsphere=qf['sphere'], c=ct.c, cw=torch.einsum('nm,nk->mk', st['w0'][0], x[0]), lost0=float((w * ~st['u0', ec]).sum()), lost=float((w * ~u).sum()), hyst=float((hy ^ st['h', ec]).sum()), nh=float(hy.sum()), far0=float((u ^ st['u0', ec]).sum()), new0=float((u & ~st['u0', ec]).sum()), Rg=Rg, cg=cg, Rf=Rf, cf=cf)
+            pr = st.get(('prev', ec)); ch = lambda a: float((o[a] ^ pr[a]).sum()); g = o['n']; e = dict(n=o['n'], gap=float(b.gap[0]), lost0=o['lost0'], lost=o['lost'], nh=o['nh'], far0=o['far0'], new0=o['new0'], pairs={a: float(o[a].sum()) for a in ('kept', 'share', 'sphere')})
+            if pr: e.update(move=float((u ^ pr['u']).sum()), hyst=o['hyst'], dc=(o['c'] - pr['c']).norm(dim=1).cpu(), dw=(o['cw'] - pr['cw']).norm(dim=1).cpu(), off=(o['c'] - o['cw']).norm(dim=1).cpu(), dR=(o['Rg'] - pr['Rg']).abs().cpu(), **{'d' + a: ch(a) for a in ('kept', 'share', 'sphere', 'fkept', 'fshare', 'fsphere')})
+            for sk_ in (1.0, 2.0):                                        # list of candidates from the spheres of the frozen members with a skin: renewed when a pair is missing
+                key = ('list', ec, sk_); need = o['fsphere']; new = key not in st or bool((need & ~st[key]).any())
+                if new: st[key] = torch.cdist(cf, cf) < Rf[:, None] + Rf + ct.rng + sk_
+                e[f'renew{sk_:g}'] = int(new)
+            r.append(e); o['u'] = u; st['prev', ec] = o; st['h', ec] = hy
+        st.update(k=k + 1, C0=C0, x=x, dq=b.dq)
+    torch.save(st, fn + '.tmp'); os.replace(fn + '.tmp', fn); print(f'  {name} {kind}: {st["k"]} of {n} geometries, {time.time() - t0:.0f} s, main memory {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20:.2f} GB', flush=True)
+    if st['k'] < n: return
+    for ec in cores:
+        r = st['R'][ec]; no = st['C0'].shape[2]; me = lambda a: np.mean([q[a] for q in r[1:]]); pa = lambda a: np.mean([q['pairs'][a] for q in r]); qu = lambda a: (lambda v: f'{float(v.mean()):.4f} (90 % {float(v.quantile(.9)):.4f}, max {float(v.max()):.3f})')(torch.stack([q[a] for q in r[1:]]).flatten().double()[::7]); at = [10, 50, n - 1]
+        print(f'  {name} {kind} eps {ec:.0e}: {me("n") / no:.1f} atoms per orbital | in or out per orbital and geometry {me("move") / no:.3f} ({me("move") / me("n") * 100:.2f} % of the entries), with hysteresis (leave at eps/3) {me("hyst") / no:.3f} at {me("nh") / no:.1f} atoms | against the start list after {at}: changed {[round(r[i]["far0"] / no, 2) for i in at]} per orbital, of it missing {[round(r[i]["new0"] / no, 2) for i in at]}; criterion outside the list, fixed at the start {[round(r[i]["lost0"] / no * 1e3, 2) for i in at]} meV per orbital, renewed {[round(r[i]["lost"] / no * 1e3, 2) for i in at]}')
+        print(f'      centroid moves per geometry {qu("dc")} Å, centre from start weights {qu("dw")} Å, distance between the two {qu("off")} Å; radius changes by {qu("dR")} Å | pairs changed per geometry, membership renewed: ' + ', '.join(f'{a} {me("d" + a) / pa(a) * 100:.2f} %' for a in ('kept', 'share', 'sphere')) + '; membership fixed: ' + ', '.join(f'{a} {me("df" + a) / pa(a) * 100:.2f} %' for a in ('kept', 'share', 'sphere')) + f' | candidate list with a skin of 1 / 2 Å renewed {sum(q["renew1"] for q in r[1:])} / {sum(q["renew2"] for q in r[1:])} times in {n - 1} geometries; smallest gap {min(q["gap"] for q in r):.2f} eV', flush=True)
+
+
 def grouping(systems, cores):
     """How far apart the orbitals of one group are and what the common support costs: atom blocks of the groups against (blocks of the orbitals) / 4, for the groups of the engine (u), nearest centres (n), similar supports from the edge inwards (m)."""
     sk = T.tables('mio', f8)
@@ -520,6 +582,9 @@ if __name__ == '__main__':
     elif sys.argv[1] == 'widths': widths(a[0].split(','), fl(a[1]))
     elif sys.argv[1] == 'crossing':
         with torch.no_grad(): crossing(a[0], fl(a[1]), int(kw.get('n', 12)))
+    elif sys.argv[1] == 'broad': broad(a[0].split(','), fl(a[1]))
+    elif sys.argv[1] == 'member':
+        with torch.no_grad(): member(a[0], a[1], int(kw.get('n', 150)), float(kw.get('budget', 50)))
     elif sys.argv[1] == 'grouping': grouping(a[0].split(','), fl(a[1]))
     elif sys.argv[1] == 'terms': terms(a[0].split(','), fl(a[1]))
     elif sys.argv[1] == 'path': path(fl(a[0]), a[1].split(','), int(kw.get('long', 150)), [int(q) for q in kw.get('batches', '0,1,2,3,4,5,6,7').split(',')], float(kw.get('budget', 0)))
